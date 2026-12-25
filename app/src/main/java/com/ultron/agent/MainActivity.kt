@@ -6,7 +6,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -41,14 +43,19 @@ class MainActivity : ComponentActivity() {
     private val ctrlOn = mutableStateOf(false); private val orbOn = mutableStateOf(false); private val msgOn = mutableStateOf(false)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
         AgentState.rootGranted.value = RootController.isGranted()
         AgentState.modelReady.value = VoskModelManager.isReady(this)
         AgentState.keep24x7.value = BrainStorage.loadKeep24x7(this)
         AgentState.voiceFxEnabled.value = BrainStorage.loadVoiceFx(this)
+        AgentState.readMessages.value = BrainStorage.loadReadMsgs(this)
         if (intent?.action == Intent.ACTION_ASSIST) AgentForegroundService.wakeLive(this)
         val mi = ActivityManager.MemoryInfo(); getSystemService(ActivityManager::class.java)?.getMemoryInfo(mi)
         val info = "${Build.MANUFACTURER.uppercase()} ${Build.MODEL} | A${Build.VERSION.RELEASE} | ${"%.1f".format(mi.totalMem / 1073741824.0)}GB"
-        if (AgentState.logs.isEmpty()) { AgentState.logs.add("ULTRON OS v0.8 — PRO HYBRID + MOVIE FX"); AgentState.logs.add("Device: $info") }
+        if (AgentState.logs.isEmpty()) { AgentState.logs.add("ULTRON OS v0.9 — REAL VOICE + FILES + NO SPAM"); AgentState.logs.add("Device: $info") }
         setContent {
             UltronScreen(info, ctrlOn.value, orbOn.value, msgOn.value,
                 { try { startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) } catch (_: Exception) { try { startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) } catch (_: Exception) { startActivity(Intent(Settings.ACTION_SETTINGS)) } } },
@@ -74,10 +81,29 @@ class MainActivity : ComponentActivity() {
 fun UltronScreen(info: String, ctrl: Boolean, orb: Boolean, msg: Boolean, onAssist: ()->Unit, onA11y: ()->Unit, onMsg: ()->Unit, onOrb: ()->Unit, onBat: ()->Unit) {
     val ctx = LocalContext.current; val scope = rememberCoroutineScope(); val ls = rememberLazyListState()
     var cfg by remember { mutableStateOf(BrainStorage.load(ctx)) }; var showSet by remember { mutableStateOf(false) }; var showMem by remember { mutableStateOf(false) }; var inp by remember { mutableStateOf("") }
-    val logs = AgentState.logs; val busy = AgentState.busy.value; val live = AgentState.liveMicEnabled.value; val k247 = AgentState.keep24x7.value; val fx = AgentState.voiceFxEnabled.value
+    val logs = AgentState.logs; val busy = AgentState.busy.value; val live = AgentState.liveMicEnabled.value; val dm = AgentState.directMode.value
+    val k247 = AgentState.keep24x7.value; val fx = AgentState.voiceFxEnabled.value; val rm = AgentState.readMessages.value
     val dl = AgentState.downloadingModel.value; val st = AgentState.orbState.value; val ve = AgentState.voiceEnabled.value; val rg = AgentState.rootGranted.value
+    val att = AgentState.pendingAttachment.value
+
     val notifL = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     val micL = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok -> if (ok) AgentForegroundService.setLiveMic(ctx, true) }
+    val fileL = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
+                var name = "file"
+                ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) name = c.getString(0) ?: name }
+                val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@rememberLauncherForActivityResult
+                if (bytes.size > 6 * 1024 * 1024) { Toast.makeText(ctx, "Max 6 MB file!", Toast.LENGTH_SHORT).show(); return@rememberLauncherForActivityResult }
+                val isText = mime.startsWith("text/") || name.endsWith(".txt") || name.endsWith(".md") || name.endsWith(".json") || name.endsWith(".csv") || name.endsWith(".kt") || name.endsWith(".py")
+                AgentState.pendingAttachment.value = if (isText) UltronAttachment(name, mime, null, String(bytes, Charsets.UTF_8))
+                else UltronAttachment(name, mime, Base64.encodeToString(bytes, Base64.NO_WRAP), null)
+                logs.add("FILE READY: $name (${bytes.size / 1024} KB)")
+            } catch (e: Exception) { logs.add("FILE ERR: ${e.message}") }
+        }
+    }
+
     fun hasMic() = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) notifL.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -88,15 +114,17 @@ fun UltronScreen(info: String, ctrl: Boolean, orb: Boolean, msg: Boolean, onAssi
     val pulse by rememberInfiniteTransition("c").animateFloat(0.78f, 1.12f, infiniteRepeatable(tween(if (st == OrbState.STANDBY) 1500 else 480), RepeatMode.Reverse), "p")
 
     Column(Modifier.fillMaxSize().background(Color(0xFF07090D)).padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Spacer(Modifier.height(8.dp))
-        Text("U L T R O N  O S", color = col, fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = 6.sp)
+        Spacer(Modifier.height(6.dp))
+        Text("U L T R O N  O S", color = col, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = 6.sp)
         Text(info, color = Color(0xFF8B949E), fontSize = 10.sp)
         Spacer(Modifier.height(6.dp))
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             AssistChip({ showSet = true }, { Text(if (cfg.apiKey.isBlank()) "SET KEY" else cfg.provider, color = if (cfg.apiKey.isBlank()) Color(0xFFFFCC00) else Color(0xFF00E5FF), fontSize = 9.5.sp) })
-            AssistChip({ if (!dl) { if (live) AgentForegroundService.setLiveMic(ctx, false) else if (hasMic()) AgentForegroundService.setLiveMic(ctx, true) else micL.launch(Manifest.permission.RECORD_AUDIO) } }, { Text(if (dl) "GET..." else if (live) "WAKE: ON" else "WAKE: OFF", color = if (live) Color(0xFF00E5FF) else Color(0xFFFFCC00), fontSize = 9.5.sp) })
-            AssistChip({ val n = !k247; AgentState.keep24x7.value = n; BrainStorage.saveKeep24x7(ctx, n); AgentForegroundService.update24x7(ctx) }, { Text(if (k247) "24/7: ON" else "24/7", color = if (k247) Color(0xFF38BDF8) else Color(0xFF888888), fontSize = 9.5.sp) })
+            AssistChip({ if (!dl) { if (live) AgentForegroundService.setLiveMic(ctx, false) else if (hasMic()) AgentForegroundService.setLiveMic(ctx, true) else micL.launch(Manifest.permission.RECORD_AUDIO) } }, { Text(if (dl) "GET..." else if (live) "MIC: ON" else "MIC: OFF", color = if (live) Color(0xFF00E5FF) else Color(0xFFFFCC00), fontSize = 9.5.sp) })
+            AssistChip({ AgentState.directMode.value = !dm; logs.add(if (!dm) "MODE: DIRECT (No wake word!)" else "MODE: WAKE ('Ultron')") }, { Text(if (dm) "DIRECT" else "WAKE", color = if (dm) Color(0xFF00E5FF) else Color(0xFFFF9500), fontSize = 9.5.sp) })
+            AssistChip({ val n = !k247; AgentState.keep24x7.value = n; BrainStorage.saveKeep24x7(ctx, n); AgentForegroundService.update24x7(ctx) }, { Text(if (k247) "24/7" else "ECO", color = if (k247) Color(0xFF38BDF8) else Color(0xFF888888), fontSize = 9.5.sp) })
             AssistChip({ val n = !fx; AgentState.voiceFxEnabled.value = n; BrainStorage.saveVoiceFx(ctx, n) }, { Text(if (fx) "FX: ON" else "FX: OFF", color = if (fx) Color(0xFFF43F5E) else Color(0xFF888888), fontSize = 9.5.sp) })
+            AssistChip({ val n = !rm; AgentState.readMessages.value = n; BrainStorage.saveReadMsgs(ctx, n) }, { Text(if (rm) "M-READ" else "M-MUTE", color = if (rm) Color(0xFF4ADE80) else Color(0xFF888888), fontSize = 9.5.sp) })
             AssistChip(onAssist, { Text("ASSIST", color = Color(0xFFF472B6), fontSize = 9.5.sp) })
             AssistChip(onMsg, { Text(if (msg) "MSG: ON" else "MSG", color = if (msg) Color(0xFF4ADE80) else Color(0xFFFFCC00), fontSize = 9.5.sp) })
             AssistChip({ showMem = true }, { Text("MEM", color = Color(0xFFC084FC), fontSize = 9.5.sp) })
@@ -107,7 +135,7 @@ fun UltronScreen(info: String, ctrl: Boolean, orb: Boolean, msg: Boolean, onAssi
             AssistChip({ AgentState.voiceEnabled.value = !ve }, { Text(if (ve) "VOICE" else "MUTE", color = if (ve) Color(0xFF4ADE80) else Color(0xFF888888), fontSize = 9.5.sp) })
             AssistChip({ AgentState.recentChat.clear(); logs.clear(); logs.add("Cleared.") }, { Text("CLR", color = Color(0xFFFF6B6B), fontSize = 9.5.sp) })
         }
-        Box(Modifier.size(122.dp).clickable { if (hasMic()) AgentForegroundService.wakeLive(ctx) else micL.launch(Manifest.permission.RECORD_AUDIO) }, Alignment.Center) {
+        Box(Modifier.size(116.dp).clickable { if (hasMic()) AgentForegroundService.wakeLive(ctx) else micL.launch(Manifest.permission.RECORD_AUDIO) }, Alignment.Center) {
             Canvas(Modifier.fillMaxSize()) {
                 drawCircle(Brush.radialGradient(listOf(col.copy(0.68f), col.copy(0.14f), Color.Transparent)), (size.minDimension / 2f) * pulse)
                 drawCircle(col, size.minDimension * 0.31f, style = Stroke(4.5f))
@@ -115,19 +143,26 @@ fun UltronScreen(info: String, ctrl: Boolean, orb: Boolean, msg: Boolean, onAssi
             }
             Text(AgentState.status.value, color = Color.White, fontSize = 8.sp, letterSpacing = 1.2.sp)
         }
-        Text("Tap core for HD voice • Say \"Ultron\" hands-free", color = Color(0xFF8B949E), fontSize = 10.sp, modifier = Modifier.padding(bottom = 6.dp))
+        if (att != null) {
+            AssistChip({ AgentState.pendingAttachment.value = null }, { Text("FILE: ${att.name}  [X]", color = Color(0xFFC084FC), fontSize = 11.sp) })
+        }
         LazyColumn(state = ls, modifier = Modifier.weight(1f).fillMaxWidth().background(Color(0xFF0D1117), RoundedCornerShape(12.dp)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(logs) { l ->
-                val c = when { l.startsWith("HEARD:") || l.startsWith("YOU") -> Color(0xFF00E5FF); l.startsWith("DONE:") || l.startsWith("ULTRON:") -> Color(0xFFFFD166); l.startsWith("LEARNED:") -> Color(0xFFC084FC); l.startsWith("MSG ") -> Color(0xFF60A5FA); l.startsWith("ERR") -> Color(0xFFFF5252); l.startsWith("  ↳") || l.startsWith("HYBRID") -> Color(0xFF4ADE80); else -> Color(0xFFA0AAB8) }
+                val c = when { l.startsWith("HEARD:") || l.startsWith("YOU") -> Color(0xFF00E5FF); l.startsWith("DONE:") || l.startsWith("ULTRON:") -> Color(0xFFFFD166); l.startsWith("LEARNED:") || l.startsWith("FILE") -> Color(0xFFC084FC); l.startsWith("MSG ") -> Color(0xFF60A5FA); l.startsWith("ERR") -> Color(0xFFFF5252); l.startsWith("  ↳") || l.startsWith("WAKE MODE") || l.startsWith("DIRECT") -> Color(0xFF4ADE80); else -> Color(0xFFA0AAB8) }
                 Text(l, color = c, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
             }
         }
         Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedTextField(inp, { inp = it }, Modifier.weight(1f), singleLine = true, placeholder = { Text("Type or tap core...", fontSize = 12.sp) },
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            FilledTonalButton({ fileL.launch(arrayOf("*/*")) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 14.dp)) { Text("FILE", fontSize = 10.sp) }
+            OutlinedTextField(inp, { inp = it }, Modifier.weight(1f), singleLine = true, placeholder = { Text("Ask / attach file...", fontSize = 12.sp) },
                 colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White, focusedBorderColor = col, unfocusedBorderColor = Color(0xFF333A45)))
-            Button(colors = ButtonDefaults.buttonColors(containerColor = if (busy) Color(0xFFB71C1C) else Color(0xFFFF3B30)), onClick = {
-                if (busy) AgentForegroundService.stopTask(ctx) else if (inp.isNotBlank()) { val g = inp.trim(); inp = ""; logs.add("YOU: $g"); AgentForegroundService.sendGoal(ctx, g) }
+            Button(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp), colors = ButtonDefaults.buttonColors(containerColor = if (busy) Color(0xFFB71C1C) else Color(0xFFFF3B30)), onClick = {
+                if (busy) AgentForegroundService.stopTask(ctx)
+                else if (inp.isNotBlank() || AgentState.pendingAttachment.value != null) {
+                    val g = inp.trim().ifBlank { "Analyze and explain this attached file." }
+                    inp = ""; logs.add("YOU: $g"); AgentForegroundService.sendGoal(ctx, g)
+                }
             }) { Text(if (busy) "STOP" else "GO", fontSize = 11.sp) }
         }
     }
