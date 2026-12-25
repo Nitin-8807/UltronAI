@@ -1,64 +1,20 @@
 package com.ultron.agent
-
 import android.content.Context
 import org.json.JSONArray
 
 object UltronMemory {
-    private const val PREFS = "ultron_memory_prefs"
-    private const val KEY_FACTS = "facts_json"
-    private const val MAX_FACTS = 80
-
-    fun load(context: Context): List<String> {
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_FACTS, "[]") ?: "[]"
-        return try {
-            val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val s = arr.optString(i).trim()
-                    if (s.isNotEmpty()) add(s)
-                }
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
+    private const val PREFS = "ultron_memory_prefs"; private const val KEY = "facts_json"; private const val MAX = 80
+    fun load(c: Context): List<String> = try {
+        val a = JSONArray(c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "[]") ?: "[]")
+        buildList { for (i in 0 until a.length()) a.optString(i).trim().takeIf { it.isNotEmpty() }?.let { add(it) } }
+    } catch (_: Exception) { emptyList() }
+    fun add(c: Context, fact: String): Boolean {
+        val clean = fact.trim().take(180); if (clean.length < 3) return false
+        val list = load(c).toMutableList(); if (list.any { it.equals(clean, true) }) return false
+        list.add(clean); while (list.size > MAX) list.removeAt(0); save(c, list); return true
     }
-
-    fun add(context: Context, fact: String): Boolean {
-        val clean = fact.trim().take(180)
-        if (clean.length < 3) return false
-        val current = load(context).toMutableList()
-        if (current.any { it.equals(clean, ignoreCase = true) }) return false
-        current.add(clean)
-        while (current.size > MAX_FACTS) current.removeAt(0)
-        saveList(context, current)
-        return true
-    }
-
-    fun removeAt(context: Context, index: Int) {
-        val current = load(context).toMutableList()
-        if (index in current.indices) {
-            current.removeAt(index)
-            saveList(context, current)
-        }
-    }
-
-    fun clear(context: Context) {
-        saveList(context, emptyList())
-    }
-
-    fun formatForPrompt(context: Context): String {
-        val facts = load(context)
-        if (facts.isEmpty()) return "(none learned yet)"
-        return facts.takeLast(30).joinToString("\n") { "- $it" }
-    }
-
-    private fun saveList(context: Context, list: List<String>) {
-        val arr = JSONArray()
-        list.forEach { arr.put(it) }
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_FACTS, arr.toString())
-            .apply()
-    }
+    fun removeAt(c: Context, i: Int) { val l = load(c).toMutableList(); if (i in l.indices) { l.removeAt(i); save(c, l) } }
+    fun clear(c: Context) = save(c, emptyList())
+    fun formatForPrompt(c: Context): String = load(c).takeLast(30).let { if (it.isEmpty()) "(none)" else it.joinToString("\n") { f -> "- $f" } }
+    private fun save(c: Context, l: List<String>) { val a = JSONArray(); l.forEach { a.put(it) }; c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, a.toString()).apply() }
 }
