@@ -13,4 +13,4 @@ jobs:
         with: { gradle-version: 8.11.1 }
       - run: gradle :app:assembleDebug --stacktrace
       - uses: actions/upload-artifact@v4
-        with: { name: ULTRON-Level9-FINAL-APK, path: app/build/outputs/apk/debug/app-debug.apk }
+        with: { name: ULTRON-Level10-SKYDIVE-APK, path: app/build/outputs/apk/debug/app-debug.apk }
