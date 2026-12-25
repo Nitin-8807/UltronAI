@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -40,13 +41,23 @@ import java.util.Locale
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
+    companion object {
+        const val EXTRA_AUTO_MIC = "auto_mic"
+    }
+
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private val ctrlEnabled = mutableStateOf(false)
+    private val autoMicTrigger = mutableStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         tts = TextToSpeech(this, this)
+        AgentState.rootGranted.value = RootController.isGranted()
+
+        if (intent?.getBooleanExtra(EXTRA_AUTO_MIC, false) == true) {
+            autoMicTrigger.value++
+        }
 
         val memInfo = ActivityManager.MemoryInfo()
         getSystemService(ActivityManager::class.java)?.getMemoryInfo(memInfo)
@@ -54,15 +65,16 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         val deviceInfo = "${Build.MANUFACTURER.uppercase()} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} | ${ramGb}GB"
 
         if (AgentState.logs.isEmpty()) {
-            AgentState.logs.add("ULTRON OS v0.3.5 — ANTI-KILL SERVICE READY")
+            AgentState.logs.add("ULTRON OS v0.4 — ALWAYS-ON + ROOT READY")
             AgentState.logs.add("Device: $deviceInfo")
-            AgentState.logs.add("1) SET KEY  2) ENABLE CTRL  3) NO KILL (Battery)")
+            AgentState.logs.add("Standby stays active after every task (ASK / STOP / EXIT in notification).")
         }
 
         setContent {
-            UltronLevel35Screen(
+            UltronLevel4Screen(
                 deviceInfo = deviceInfo,
                 ctrlEnabled = ctrlEnabled.value,
+                autoMicTrigger = autoMicTrigger.value,
                 openA11ySettings = {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 },
@@ -79,9 +91,17 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_AUTO_MIC, false)) {
+            autoMicTrigger.value++
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         ctrlEnabled.value = PhoneAccessibilityService.instance != null
+        AgentState.rootGranted.value = RootController.isGranted()
     }
 
     override fun onInit(status: Int) {
@@ -108,9 +128,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun UltronLevel35Screen(
+fun UltronLevel4Screen(
     deviceInfo: String,
     ctrlEnabled: Boolean,
+    autoMicTrigger: Int,
     openA11ySettings: () -> Unit,
     openBatterySettings: () -> Unit,
     speak: (String) -> Unit,
@@ -130,6 +151,9 @@ fun UltronLevel35Screen(
     val history = remember { mutableStateListOf<ChatTurn>() }
     val logs = AgentState.logs
     val busy = AgentState.busy.value || chatBusy
+    val alwaysOn = AgentState.alwaysOn.value
+    val rootGranted = AgentState.rootGranted.value
+    val pendingConfirm = AgentState.pendingConfirm.value
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -142,6 +166,9 @@ fun UltronLevel35Screen(
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (AgentState.alwaysOn.value && !AgentState.serviceActive.value) {
+            AgentForegroundService.startStandby(context)
         }
     }
 
@@ -202,6 +229,18 @@ fun UltronLevel35Screen(
         else logs.add("ERROR: Microphone permission denied.")
     }
 
+    // Trigger mic automatically when user taps ASK in notification!
+    LaunchedEffect(autoMicTrigger) {
+        if (autoMicTrigger > 0) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) launchSpeech()
+            else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     LaunchedEffect(logs.size) {
         if (logs.isNotEmpty()) listState.animateScrollToItem(logs.lastIndex)
     }
@@ -234,7 +273,7 @@ fun UltronLevel35Screen(
         Spacer(Modifier.height(8.dp))
 
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             AssistChip(
@@ -243,7 +282,7 @@ fun UltronLevel35Screen(
                     Text(
                         if (config.apiKey.isBlank()) "SET KEY" else config.provider,
                         color = if (config.apiKey.isBlank()) Color(0xFFFFCC00) else Color(0xFF00E5FF),
-                        fontSize = 11.sp
+                        fontSize = 10.5.sp
                     )
                 }
             )
@@ -253,13 +292,49 @@ fun UltronLevel35Screen(
                     Text(
                         if (ctrlEnabled) "CTRL: ON" else "ENABLE CTRL",
                         color = if (ctrlEnabled) Color(0xFF4ADE80) else Color(0xFFFFCC00),
-                        fontSize = 11.sp
+                        fontSize = 10.5.sp
+                    )
+                }
+            )
+            AssistChip(
+                onClick = {
+                    scope.launch {
+                        val ok = RootController.requestRoot()
+                        AgentState.rootGranted.value = ok
+                        Toast.makeText(
+                            context,
+                            if (ok) "ROOT GRANTED!" else "No root detected (Normal mode active)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        logs.add(if (ok) "ROOT: Superuser access granted!" else "ROOT: Not available on this device.")
+                    }
+                },
+                label = {
+                    Text(
+                        if (rootGranted) "ROOT: ON" else "ROOT",
+                        color = if (rootGranted) Color(0xFFFF9500) else Color(0xFF888888),
+                        fontSize = 10.5.sp
+                    )
+                }
+            )
+            AssistChip(
+                onClick = {
+                    val next = !alwaysOn
+                    AgentState.alwaysOn.value = next
+                    if (next) AgentForegroundService.startStandby(context)
+                    else AgentForegroundService.exitService(context)
+                },
+                label = {
+                    Text(
+                        if (alwaysOn) "KEEP ON" else "AUTO OFF",
+                        color = if (alwaysOn) Color(0xFF38BDF8) else Color(0xFF888888),
+                        fontSize = 10.5.sp
                     )
                 }
             )
             AssistChip(
                 onClick = openBatterySettings,
-                label = { Text("NO KILL", color = Color(0xFF38BDF8), fontSize = 11.sp) }
+                label = { Text("NO KILL", color = Color(0xFF38BDF8), fontSize = 10.5.sp) }
             )
             AssistChip(
                 onClick = { agentMode = !agentMode },
@@ -267,7 +342,7 @@ fun UltronLevel35Screen(
                     Text(
                         if (agentMode) "AGENT" else "CHAT",
                         color = if (agentMode) Color(0xFFFF9500) else Color(0xFF00E5FF),
-                        fontSize = 11.sp
+                        fontSize = 10.5.sp
                     )
                 }
             )
@@ -280,7 +355,7 @@ fun UltronLevel35Screen(
                     Text(
                         if (voiceEnabled) "VOICE" else "MUTE",
                         color = if (voiceEnabled) Color(0xFF4ADE80) else Color(0xFF888888),
-                        fontSize = 11.sp
+                        fontSize = 10.5.sp
                     )
                 }
             )
@@ -288,13 +363,13 @@ fun UltronLevel35Screen(
                 onClick = {
                     history.clear()
                     logs.clear()
-                    logs.add("Log cleared. Ready.")
+                    logs.add("Log cleared. Standby active.")
                 },
-                label = { Text("CLR", color = Color(0xFFFF6B6B), fontSize = 11.sp) }
+                label = { Text("CLR", color = Color(0xFFFF6B6B), fontSize = 10.5.sp) }
             )
         }
 
-        Box(modifier = Modifier.size(126.dp), contentAlignment = Alignment.Center) {
+        Box(modifier = Modifier.size(118.dp), contentAlignment = Alignment.Center) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val glow = if (busy) Color(0xAA00E5FF) else Color(0xAAFF2D20)
                 val fade = if (busy) Color(0x2200E5FF) else Color(0x22FF2D20)
@@ -313,9 +388,12 @@ fun UltronLevel35Screen(
                     style = Stroke(width = 3f)
                 )
             }
-            if (busy) {
-                Text(if (agentMode) "ACTING" else "THINKING", color = Color.White, fontSize = 9.sp, letterSpacing = 1.5.sp)
-            }
+            Text(
+                if (busy) "ACTING" else if (alwaysOn) "STANDBY" else "IDLE",
+                color = Color.White,
+                fontSize = 8.5.sp,
+                letterSpacing = 1.5.sp
+            )
         }
 
         LazyColumn(
@@ -332,7 +410,7 @@ fun UltronLevel35Screen(
                     line.startsWith("YOU:") -> Color(0xFF00E5FF)
                     line.startsWith("DONE:") || line.startsWith("ULTRON:") -> Color(0xFFFFD166)
                     line.startsWith("ERROR:") || line.startsWith("STOPPED") -> Color(0xFFFF5252)
-                    line.startsWith("ASK USER:") -> Color(0xFFFF9500)
+                    line.startsWith("ASK USER:") || line.startsWith("ROOT:") -> Color(0xFFFF9500)
                     line.startsWith("  ↳") -> Color(0xFF4ADE80)
                     else -> Color(0xFFA0AAB8)
                 }
@@ -358,7 +436,7 @@ fun UltronLevel35Screen(
                 modifier = Modifier.weight(1f),
                 singleLine = true,
                 placeholder = {
-                    Text(if (agentMode) "Ex: Open YouTube & search lo-fi" else "Ask ULTRON...", fontSize = 12.sp)
+                    Text(if (agentMode) "Ex: WiFi off / Open YT..." else "Ask ULTRON...", fontSize = 12.sp)
                 },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
@@ -387,7 +465,7 @@ fun UltronLevel35Screen(
                 ),
                 onClick = {
                     if (busy) {
-                        AgentForegroundService.stopAgent(context)
+                        AgentForegroundService.stopTask(context)
                         chatBusy = false
                     } else {
                         submitGoal(input)
@@ -397,6 +475,20 @@ fun UltronLevel35Screen(
                 Text(if (busy) "STOP" else "GO", fontSize = 11.sp)
             }
         }
+    }
+
+    pendingConfirm?.let { (cmd, deferred) ->
+        AlertDialog(
+            onDismissRequest = { deferred.complete(false) },
+            title = { Text("Root Command Approval") },
+            text = { Text("Allow ULTRON to run:\n\n$cmd", fontFamily = FontFamily.Monospace) },
+            confirmButton = {
+                TextButton(onClick = { deferred.complete(true) }) { Text("ALLOW") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deferred.complete(false) }) { Text("DENY") }
+            }
+        )
     }
 
     if (showSettings) {

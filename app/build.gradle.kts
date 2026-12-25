@@ -12,8 +12,8 @@ android {
         applicationId = "com.ultron.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.3.5"
+        versionCode = 5
+        versionName = "0.4"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -30,4 +30,5 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.10.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.github.topjohnwu.libsu:core:6.0.0")
 }

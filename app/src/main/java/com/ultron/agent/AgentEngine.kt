@@ -16,6 +16,7 @@ data class AgentAction(
     val endY: Int? = null,
     val text: String? = null,
     val pressEnter: Boolean = false,
+    val command: String? = null,
     val message: String? = null
 )
 
@@ -50,23 +51,22 @@ fun parseAgentAction(raw: String): AgentAction {
         endY = obj.nullableInt("endY"),
         text = obj.nullableString("text"),
         pressEnter = obj.optBoolean("pressEnter", false),
+        command = obj.nullableString("command"),
         message = obj.nullableString("message")
     )
 }
 
 object AppLauncher {
-    fun launchByNameOrPkg(context: Context, query: String): String {
+    fun launchByNameOrPkg(context: Context, query: String): Pair<Boolean, String> {
         val pm = context.packageManager
         val q = query.trim().lowercase()
 
-        // Try direct package name first
         pm.getLaunchIntentForPackage(query.trim())?.let { intent ->
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
-            return "OK: launched package ${query.trim()}"
+            return true to "OK: launched ${query.trim()}"
         }
 
-        // Search all installed launcher apps by display name
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(mainIntent, 0)
         var exactMatch: String? = null
@@ -86,24 +86,34 @@ object AppLauncher {
         }
 
         val chosenPkg = exactMatch ?: partialMatch?.first
-            ?: return "FAILED: app '$query' not found on device"
+            ?: return false to "FAILED: app '$query' not found"
         val launch = pm.getLaunchIntentForPackage(chosenPkg)
-            ?: return "FAILED: cannot open $chosenPkg"
+            ?: return false to "FAILED: cannot open $chosenPkg"
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(launch)
-        return "OK: launched ${partialMatch?.second ?: query} ($chosenPkg)"
+        return true to "OK: launched ${partialMatch?.second ?: query}"
     }
 }
 
 class ActionExecutor(private val context: Context) {
-    suspend fun execute(act: AgentAction): String {
+    suspend fun execute(
+        act: AgentAction,
+        useRoot: Boolean,
+        onConfirmRoot: suspend (String) -> Boolean
+    ): String {
         val a11y = PhoneAccessibilityService.instance
         val (w, h) = a11y?.screenSize() ?: (1080 to 2400)
 
         return when (act.action) {
             "launch_app" -> {
                 val name = act.appName ?: act.text ?: return "ERROR: missing appName"
-                AppLauncher.launchByNameOrPkg(context, name)
+                val (ok, msg) = AppLauncher.launchByNameOrPkg(context, name)
+                if (!ok && useRoot) {
+                    RootController.launchPackage(name).fold(
+                        { "OK (root): launched $name" },
+                        { msg }
+                    )
+                } else msg
             }
             "click_node" -> {
                 val id = act.nodeId ?: return "ERROR: missing nodeId"
@@ -113,41 +123,92 @@ class ActionExecutor(private val context: Context) {
             "tap" -> {
                 val x = act.x ?: return "ERROR: missing x"
                 val y = act.y ?: return "ERROR: missing y"
-                if (a11y?.tap(x.toFloat(), y.toFloat()) == true) "OK: tapped ($x,$y)"
-                else "FAILED: accessibility off"
+                if (useRoot) {
+                    RootController.tap(x, y).fold({ "OK (root): tap $x,$y" }, { "ERROR: ${it.message}" })
+                } else {
+                    if (a11y?.tap(x.toFloat(), y.toFloat()) == true) "OK: tapped ($x,$y)"
+                    else "FAILED: accessibility off"
+                }
             }
             "type" -> {
                 val txt = act.text ?: return "ERROR: missing text"
-                if (a11y == null) return "FAILED: accessibility off"
-                var ok = a11y.typeInNode(act.nodeId, txt, act.pressEnter)
-                if (!ok && act.nodeId != null) {
-                    // Click wrapper first to focus inner EditText, then type
+                var ok = a11y?.typeInNode(act.nodeId, txt, act.pressEnter) == true
+                if (!ok && act.nodeId != null && a11y != null) {
                     a11y.clickNode(act.nodeId)
                     delay(400)
                     ok = a11y.typeInNode(null, txt, act.pressEnter)
                 }
-                if (ok) "OK: typed '$txt'" else "FAILED: no editable field found"
+                if (ok) "OK: typed '$txt'"
+                else if (useRoot) {
+                    RootController.typeText(txt).fold({
+                        if (act.pressEnter) RootController.keyEvent(66)
+                        "OK (root): typed '$txt'"
+                    }, { "ERROR: ${it.message}" })
+                } else "FAILED: no editable field found"
             }
             "scroll_down" -> {
-                if (a11y?.swipe(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.28f, 380) == true) "OK: scrolled down"
-                else "FAILED: accessibility off"
+                if (useRoot) {
+                    RootController.swipe(w / 2, (h * 0.78).toInt(), w / 2, (h * 0.28).toInt(), 360)
+                        .fold({ "OK (root): scrolled down" }, { "ERROR: ${it.message}" })
+                } else {
+                    if (a11y?.swipe(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.28f, 380) == true) "OK: scrolled down"
+                    else "FAILED: accessibility off"
+                }
             }
             "scroll_up" -> {
-                if (a11y?.swipe(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.78f, 380) == true) "OK: scrolled up"
-                else "FAILED: accessibility off"
+                if (useRoot) {
+                    RootController.swipe(w / 2, (h * 0.30).toInt(), w / 2, (h * 0.78).toInt(), 360)
+                        .fold({ "OK (root): scrolled up" }, { "ERROR: ${it.message}" })
+                } else {
+                    if (a11y?.swipe(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.78f, 380) == true) "OK: scrolled up"
+                    else "FAILED: accessibility off"
+                }
             }
             "swipe" -> {
-                val x1 = (act.x ?: (w / 2)).toFloat()
-                val y1 = (act.y ?: (h * 3 / 4)).toFloat()
-                val x2 = (act.endX ?: (w / 2)).toFloat()
-                val y2 = (act.endY ?: (h / 4)).toFloat()
-                if (a11y?.swipe(x1, y1, x2, y2, 350) == true) "OK: swiped"
-                else "FAILED: accessibility off"
+                val x1 = act.x ?: (w / 2)
+                val y1 = act.y ?: (h * 3 / 4)
+                val x2 = act.endX ?: (w / 2)
+                val y2 = act.endY ?: (h / 4)
+                if (useRoot) {
+                    RootController.swipe(x1, y1, x2, y2, 350)
+                        .fold({ "OK (root): swiped" }, { "ERROR: ${it.message}" })
+                } else {
+                    if (a11y?.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), 350) == true) "OK: swiped"
+                    else "FAILED: accessibility off"
+                }
             }
-            "back" -> if (a11y?.goBack() == true) "OK: back" else "FAILED: accessibility off"
-            "home" -> if (a11y?.goHome() == true) "OK: home" else "FAILED: accessibility off"
-            "recents" -> if (a11y?.openRecents() == true) "OK: recents" else "FAILED: accessibility off"
+            "back" -> if (useRoot) {
+                RootController.keyEvent(4).fold({ "OK (root): back" }, { "ERROR: ${it.message}" })
+            } else { if (a11y?.goBack() == true) "OK: back" else "FAILED: accessibility off" }
+            "home" -> if (useRoot) {
+                RootController.keyEvent(3).fold({ "OK (root): home" }, { "ERROR: ${it.message}" })
+            } else { if (a11y?.goHome() == true) "OK: home" else "FAILED: accessibility off" }
+            "recents" -> if (useRoot) {
+                RootController.keyEvent(187).fold({ "OK (root): recents" }, { "ERROR: ${it.message}" })
+            } else { if (a11y?.openRecents() == true) "OK: recents" else "FAILED: accessibility off" }
             "notifications" -> if (a11y?.openNotifications() == true) "OK: notifications" else "FAILED: accessibility off"
+
+            "wifi_on" -> if (useRoot) RootController.setWifi(true).fold({ "OK (root): WiFi ON" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
+            "wifi_off" -> if (useRoot) RootController.setWifi(false).fold({ "OK (root): WiFi OFF" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
+            "data_on" -> if (useRoot) RootController.setData(true).fold({ "OK (root): Data ON" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
+            "data_off" -> if (useRoot) RootController.setData(false).fold({ "OK (root): Data OFF" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
+            "bluetooth_on" -> if (useRoot) RootController.setBluetooth(true).fold({ "OK (root): Bluetooth ON" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
+            "bluetooth_off" -> if (useRoot) RootController.setBluetooth(false).fold({ "OK (root): Bluetooth OFF" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
+
+            "root_shell" -> {
+                if (!useRoot) return "FAILED: Root not enabled on this phone"
+                val cmd = act.command ?: return "ERROR: missing command"
+                if (SafetyGuard.isDangerous(cmd)) {
+                    return "BLOCKED: dangerous command rejected ($cmd)"
+                }
+                val allowed = onConfirmRoot(cmd)
+                if (!allowed) return "CANCELLED: user denied root command"
+                RootController.exec(cmd).fold(
+                    { "OK (root): ${it.take(350)}" },
+                    { "ERROR (root): ${it.message}" }
+                )
+            }
+
             "wait" -> {
                 delay(1500)
                 "OK: waited 1.5s"
@@ -174,10 +235,12 @@ class AgentLoop(
         config: BrainConfig,
         goal: String,
         onLog: (String) -> Unit,
+        onConfirmRoot: suspend (String) -> Boolean,
         onFinishSpeak: (String) -> Unit
     ) {
         cancelled = false
         val history = mutableListOf<String>()
+        val rootAvail = RootController.isGranted()
 
         for (step in 1..maxSteps) {
             if (cancelled) {
@@ -186,13 +249,12 @@ class AgentLoop(
             }
 
             val screen = PhoneAccessibilityService.instance?.dumpScreen()
-                ?: "ACCESSIBILITY_OFF (User can still use launch_app, tell them to enable ULTRON Screen Control for taps/typing)"
+                ?: "ACCESSIBILITY_OFF"
 
             val raw = try {
-                BrainClient.decideAction(config, goal, screen, history)
+                BrainClient.decideAction(config, goal, screen, history, rootAvail)
             } catch (e: Exception) {
-                val msg = "ERROR: ${e.message}"
-                onLog(msg)
+                onLog("ERROR: ${e.message}")
                 onFinishSpeak("Network ya API error aa gaya.")
                 return
             }
@@ -200,7 +262,7 @@ class AgentLoop(
             val act = try {
                 parseAgentAction(raw)
             } catch (_: Exception) {
-                onLog("[$step] Bad JSON from AI: ${raw.take(120)}")
+                onLog("[$step] Bad JSON: ${raw.take(120)}")
                 history.add("Step $step: ERROR invalid JSON, return strict JSON only.")
                 continue
             }
@@ -221,14 +283,14 @@ class AgentLoop(
                     return
                 }
                 else -> {
-                    val res = executor.execute(act)
+                    val res = executor.execute(act, rootAvail, onConfirmRoot)
                     onLog("  ↳ $res")
-                    history.add("Step $step: ${act.action}(app=${act.appName}, node=${act.nodeId}, text=${act.text}) => $res")
+                    history.add("Step $step: ${act.action}(app=${act.appName}, node=${act.nodeId}, cmd=${act.command}) => $res")
                     delay(if (act.action == "launch_app") 1600 else 1000)
                 }
             }
         }
         onLog("Stopped after $maxSteps steps.")
-        onFinishSpeak("Max steps ho gaye, task yahin rok diya.")
+        onFinishSpeak("Max steps ho gaye, standby pe aa gaya.")
     }
 }
