@@ -1,13 +1,17 @@
 package com.ultron.agent
 
+import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -32,35 +36,58 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import java.util.Locale
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private val ctrlEnabled = mutableStateOf(false)
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var agentLoop: AgentLoop
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         tts = TextToSpeech(this, this)
+        agentLoop = AgentLoop(applicationContext)
 
         val memInfo = ActivityManager.MemoryInfo()
         getSystemService(ActivityManager::class.java)?.getMemoryInfo(memInfo)
         val ramGb = (memInfo.totalMem / (1024.0 * 1024.0 * 1024.0)).let { "%.1f".format(it) }
-        val deviceInfo = "${Build.MANUFACTURER.uppercase()} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} | ${ramGb}GB RAM"
+        val deviceInfo = "${Build.MANUFACTURER.uppercase()} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} | ${ramGb}GB"
 
         setContent {
-            UltronLevel2Screen(
+            UltronLevel3Screen(
                 deviceInfo = deviceInfo,
+                ctrlEnabled = ctrlEnabled.value,
+                openA11ySettings = {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                },
+                appScope = appScope,
+                agentLoop = agentLoop,
                 speak = { text -> speakOut(text) },
-                stopSpeak = { tts?.stop() }
+                stopSpeak = { tts?.stop() },
+                showToast = { msg ->
+                    Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+                }
             )
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ctrlEnabled.value = PhoneAccessibilityService.instance != null
     }
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             tts?.language = Locale("en", "IN")
-            tts?.setPitch(0.78f)      // Deeper ULTRON tone
+            tts?.setPitch(0.78f)
             tts?.setSpeechRate(0.96f)
             ttsReady = true
         }
@@ -73,56 +100,83 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        agentLoop.stop()
+        appScope.cancel()
         tts?.stop()
         tts?.shutdown()
         super.onDestroy()
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun UltronLevel2Screen(
+fun UltronLevel3Screen(
     deviceInfo: String,
+    ctrlEnabled: Boolean,
+    openA11ySettings: () -> Unit,
+    appScope: CoroutineScope,
+    agentLoop: AgentLoop,
     speak: (String) -> Unit,
-    stopSpeak: () -> Unit
+    stopSpeak: () -> Unit,
+    showToast: (String) -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
     var config by remember { mutableStateOf(BrainStorage.load(context)) }
     var showSettings by remember { mutableStateOf(false) }
     var voiceEnabled by remember { mutableStateOf(true) }
-    var thinking by remember { mutableStateOf(false) }
+    var agentMode by remember { mutableStateOf(true) }
+    var busy by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
 
     val history = remember { mutableStateListOf<ChatTurn>() }
     val logs = remember {
         mutableStateListOf(
-            "ULTRON OS v0.2 — BRAIN & VOICE ONLINE",
+            "ULTRON OS v0.3 — HUMAN CONTROL READY",
             "Device: $deviceInfo",
-            if (config.apiKey.isBlank()) "Tip: Upar KEY dabake apni free Gemini/Groq API key daalo."
-            else "Brain Ready: ${config.provider} (${config.model})"
+            if (config.apiKey.isBlank()) "1) Tap SET KEY to add Gemini/Groq key."
+            else "Brain Ready: ${config.provider} (${config.model})",
+            "2) Tap CTRL pill to turn ON Screen Control."
         )
     }
 
-    fun sendToUltron(rawText: String) {
+    fun submitGoal(rawText: String) {
         val msg = rawText.trim()
-        if (msg.isBlank() || thinking) return
+        if (msg.isBlank() || busy) return
         input = ""
         logs.add("YOU: $msg")
-        thinking = true
+        busy = true
 
-        scope.launch {
-            try {
-                val reply = BrainClient.ask(config, history.toList(), msg)
-                history.add(ChatTurn(true, msg))
-                history.add(ChatTurn(false, reply))
-                logs.add("ULTRON: $reply")
-                if (voiceEnabled) speak(reply)
-            } catch (e: Exception) {
-                logs.add("ERROR: ${e.message ?: "Network error"}")
-            } finally {
-                thinking = false
+        if (agentMode) {
+            appScope.launch {
+                try {
+                    agentLoop.run(
+                        config = config,
+                        goal = msg,
+                        onLog = { line -> logs.add(line) },
+                        onFinishSpeak = { reply ->
+                            showToast("ULTRON: $reply")
+                            if (voiceEnabled) speak(reply)
+                        }
+                    )
+                } finally {
+                    busy = false
+                }
+            }
+        } else {
+            appScope.launch {
+                try {
+                    val reply = BrainClient.askChat(config, history.toList(), msg)
+                    history.add(ChatTurn(true, msg))
+                    history.add(ChatTurn(false, reply))
+                    logs.add("ULTRON: $reply")
+                    if (voiceEnabled) speak(reply)
+                } catch (e: Exception) {
+                    logs.add("ERROR: ${e.message ?: "Network error"}")
+                } finally {
+                    busy = false
+                }
             }
         }
     }
@@ -134,23 +188,39 @@ fun UltronLevel2Screen(
             val spoken = result.data
                 ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
                 ?.firstOrNull()
-            if (!spoken.isNullOrBlank()) {
-                sendToUltron(spoken)
-            }
+            if (!spoken.isNullOrBlank()) submitGoal(spoken)
         }
     }
 
-    LaunchedEffect(logs.size) {
-        if (logs.isNotEmpty()) {
-            listState.animateScrollToItem(logs.lastIndex)
+    fun launchSpeech() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Command ULTRON...")
         }
+        try {
+            speechLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            logs.add("ERROR: Google Speech Service not found on this phone.")
+        }
+    }
+
+    val micPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) launchSpeech()
+        else logs.add("ERROR: Microphone permission denied.")
+    }
+
+    LaunchedEffect(logs.size) {
+        if (logs.isNotEmpty()) listState.animateScrollToItem(logs.lastIndex)
     }
 
     val infinite = rememberInfiniteTransition(label = "core")
     val pulse by infinite.animateFloat(
         initialValue = 0.78f,
         targetValue = 1.12f,
-        animationSpec = infiniteRepeatable(tween(if (thinking) 450 else 1500), RepeatMode.Reverse),
+        animationSpec = infiniteRepeatable(tween(if (busy) 420 else 1500), RepeatMode.Reverse),
         label = "pulse"
     )
 
@@ -161,27 +231,21 @@ fun UltronLevel2Screen(
             .padding(14.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
         Text(
             text = "U L T R O N  O S",
-            color = if (thinking) Color(0xFF00E5FF) else Color(0xFFFF3B30),
-            fontSize = 22.sp,
+            color = if (busy) Color(0xFF00E5FF) else Color(0xFFFF3B30),
+            fontSize = 21.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 6.sp
         )
-        Text(
-            text = deviceInfo,
-            color = Color(0xFF8B949E),
-            fontSize = 10.sp,
-            modifier = Modifier.padding(top = 4.dp)
-        )
+        Text(text = deviceInfo, color = Color(0xFF8B949E), fontSize = 10.sp)
 
         Spacer(Modifier.height(8.dp))
 
-        // Control Pills
-        Row(
+        FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             AssistChip(
                 onClick = { showSettings = true },
@@ -194,13 +258,33 @@ fun UltronLevel2Screen(
                 }
             )
             AssistChip(
+                onClick = openA11ySettings,
+                label = {
+                    Text(
+                        if (ctrlEnabled) "CTRL: ON" else "ENABLE CTRL",
+                        color = if (ctrlEnabled) Color(0xFF4ADE80) else Color(0xFFFFCC00),
+                        fontSize = 11.sp
+                    )
+                }
+            )
+            AssistChip(
+                onClick = { agentMode = !agentMode },
+                label = {
+                    Text(
+                        if (agentMode) "MODE: AGENT" else "MODE: CHAT",
+                        color = if (agentMode) Color(0xFFFF9500) else Color(0xFF00E5FF),
+                        fontSize = 11.sp
+                    )
+                }
+            )
+            AssistChip(
                 onClick = {
                     voiceEnabled = !voiceEnabled
                     if (!voiceEnabled) stopSpeak()
                 },
                 label = {
                     Text(
-                        if (voiceEnabled) "VOICE ON" else "MUTED",
+                        if (voiceEnabled) "VOICE" else "MUTE",
                         color = if (voiceEnabled) Color(0xFF4ADE80) else Color(0xFF888888),
                         fontSize = 11.sp
                     )
@@ -210,41 +294,38 @@ fun UltronLevel2Screen(
                 onClick = {
                     history.clear()
                     logs.clear()
-                    logs.add("Memory cleared. Ready.")
+                    logs.add("Log cleared. Ready.")
                 },
                 label = { Text("CLR", color = Color(0xFFFF6B6B), fontSize = 11.sp) }
             )
         }
 
         // Core Orb
-        Box(
-            modifier = Modifier.size(145.dp),
-            contentAlignment = Alignment.Center
-        ) {
+        Box(modifier = Modifier.size(132.dp), contentAlignment = Alignment.Center) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val glow = if (thinking) Color(0xAA00E5FF) else Color(0xAAFF2D20)
-                val fade = if (thinking) Color(0x2200E5FF) else Color(0x22FF2D20)
+                val glow = if (busy) Color(0xAA00E5FF) else Color(0xAAFF2D20)
+                val fade = if (busy) Color(0x2200E5FF) else Color(0x22FF2D20)
                 drawCircle(
                     brush = Brush.radialGradient(listOf(glow, fade, Color.Transparent)),
                     radius = (size.minDimension / 2f) * pulse
                 )
                 drawCircle(
-                    color = if (thinking) Color(0xFF00E5FF) else Color(0xFFFF3B30),
+                    color = if (busy) Color(0xFF00E5FF) else Color(0xFFFF3B30),
                     radius = size.minDimension * 0.30f,
                     style = Stroke(width = 4.5f)
                 )
                 drawCircle(
-                    color = if (thinking) Color(0xFFFF3B30) else Color(0xFF00E5FF),
+                    color = if (busy) Color(0xFFFF3B30) else Color(0xFF00E5FF),
                     radius = size.minDimension * 0.16f * pulse,
                     style = Stroke(width = 3f)
                 )
             }
-            if (thinking) {
-                Text("THINKING", color = Color.White, fontSize = 9.sp, letterSpacing = 2.sp)
+            if (busy) {
+                Text(if (agentMode) "ACTING" else "THINKING", color = Color.White, fontSize = 9.sp, letterSpacing = 1.5.sp)
             }
         }
 
-        // Live Chat Feed
+        // Feed
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -252,27 +333,29 @@ fun UltronLevel2Screen(
                 .fillMaxWidth()
                 .background(Color(0xFF0D1117), RoundedCornerShape(12.dp))
                 .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             items(logs) { line ->
                 val color = when {
                     line.startsWith("YOU:") -> Color(0xFF00E5FF)
-                    line.startsWith("ULTRON:") -> Color(0xFFFFD166)
-                    line.startsWith("ERROR:") -> Color(0xFFFF5252)
-                    else -> Color(0xFF9BA3B0)
+                    line.startsWith("DONE:") || line.startsWith("ULTRON:") -> Color(0xFFFFD166)
+                    line.startsWith("ERROR:") || line.startsWith("STOPPED") -> Color(0xFFFF5252)
+                    line.startsWith("ASK USER:") -> Color(0xFFFF9500)
+                    line.startsWith("  ↳") -> Color(0xFF4ADE80)
+                    else -> Color(0xFFA0AAB8)
                 }
                 Text(
                     text = line,
                     color = color,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 12.5.sp
+                    fontSize = 11.5.sp
                 )
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
-        // Input + Mic + Send
+        // Command Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -283,7 +366,9 @@ fun UltronLevel2Screen(
                 onValueChange = { input = it },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                placeholder = { Text("Ask ULTRON...", fontSize = 13.sp) },
+                placeholder = {
+                    Text(if (agentMode) "Ex: Open YouTube & search lo-fi" else "Ask ULTRON...", fontSize = 12.sp)
+                },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White,
@@ -292,29 +377,33 @@ fun UltronLevel2Screen(
                 )
             )
             FilledTonalButton(
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 14.dp),
                 onClick = {
-                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-                        putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to ULTRON...")
-                    }
-                    try {
-                        speechLauncher.launch(intent)
-                    } catch (_: ActivityNotFoundException) {
-                        logs.add("ERROR: Speech recognizer not found on this phone.")
+                    val granted = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (granted) launchSpeech()
+                    else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            ) {
+                Text("MIC", fontSize = 11.sp)
+            }
+            Button(
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (busy) Color(0xFFB71C1C) else Color(0xFFFF3B30)
+                ),
+                onClick = {
+                    if (busy) {
+                        agentLoop.stop()
+                        busy = false
+                    } else {
+                        submitGoal(input)
                     }
                 }
             ) {
-                Text("MIC", fontSize = 12.sp)
-            }
-            Button(
-                enabled = !thinking,
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF3B30)),
-                onClick = { sendToUltron(input) }
-            ) {
-                Text("GO", fontSize = 12.sp)
+                Text(if (busy) "STOP" else "GO", fontSize = 11.sp)
             }
         }
     }
@@ -391,14 +480,7 @@ fun SettingsDialog(
         },
         confirmButton = {
             TextButton(onClick = {
-                onSave(
-                    BrainConfig(
-                        provider = provider,
-                        apiKey = apiKey,
-                        model = model,
-                        openAiEndpoint = endpoint
-                    )
-                )
+                onSave(BrainConfig(provider, apiKey, model, endpoint))
             }) { Text("SAVE") }
         },
         dismissButton = {
