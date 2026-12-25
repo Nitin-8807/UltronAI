@@ -12,21 +12,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
+/**
+ * Movie-style deep Hindi/English ULTRON voice DSP:
+ * - 0.78x deep chest formant/pitch drop (smooth linear resample)
+ * - Bass warmth filter + 3-tap dark hall slapback reverb
+ * - Subtle 18Hz cinematic growl texture (no harsh buzzing!)
+ */
 object UltronVoiceFX {
     @Volatile private var activeTrack: AudioTrack? = null
-    fun stopPlayback() {
-        try { activeTrack?.stop(); activeTrack?.release() } catch (_: Exception) {}
-        activeTrack = null
-    }
+    fun stopPlayback() { try { activeTrack?.stop(); activeTrack?.release() } catch (_: Exception) {}; activeTrack = null }
 
     suspend fun playWakeChime() = withContext(Dispatchers.IO) {
-        val sr = 16000; val count = (sr * 0.14).toInt(); val s = ShortArray(count)
+        val sr = 16000; val count = (sr * 0.13).toInt(); val s = ShortArray(count)
         for (i in 0 until count) {
             val t = i.toDouble() / sr
-            val freq = 180.0 + (290.0 * i / count)
+            val freq = 140.0 + (230.0 * i / count)
             val env = sin(PI * i / count)
             val w = sin(2.0 * PI * freq * t) * 0.7 + sin(2.0 * PI * freq * 0.5 * t) * 0.3
-            s[i] = (w * env * 11500).toInt().coerceIn(-32767, 32767).toShort()
+            s[i] = (w * env * 12000).toInt().coerceIn(-32767, 32767).toShort()
         }
         playShorts(s, sr)
     }
@@ -37,8 +40,7 @@ object UltronVoiceFX {
         val (mono, sr) = parsed
         if (mono.size < 16) return@withContext false
 
-        // 1) Deep resonant formant/pitch lowering (0.85x smooth linear resample)
-        val pitchFactor = 0.85
+        val pitchFactor = 0.78 // Deep authoritative James Spader / Hindi Ultron chest bass!
         val newLen = (mono.size / pitchFactor).toInt().coerceAtLeast(1)
         val deep = DoubleArray(newLen)
         for (i in 0 until newLen) {
@@ -49,21 +51,21 @@ object UltronVoiceFX {
             deep[i] = (mono[idx] * (1.0 - frac) + mono[next] * frac) / 32768.0
         }
 
-        // 2) Smooth bass warmth + subtle metallic edge + dark chamber slapback
         val out = ShortArray(newLen)
-        val dComb = (sr * 0.008).toInt().coerceAtLeast(1)
-        val d1 = (sr * 0.046).toInt().coerceAtLeast(1)
-        val d2 = (sr * 0.094).toInt().coerceAtLeast(1)
-        var lp = 0.0
+        val d1 = (sr * 0.042).toInt().coerceAtLeast(1)
+        val d2 = (sr * 0.089).toInt().coerceAtLeast(1)
+        val d3 = (sr * 0.145).toInt().coerceAtLeast(1)
+        var lp = 0.0; var bassLp = 0.0
         for (i in 0 until newLen) {
             val dry = deep[i]
-            lp = lp * 0.22 + dry * 0.78 // Gentle warmth (cuts harsh hiss)
-            val comb = if (i >= dComb) deep[i - dComb] * 0.14 else 0.0
-            val sub = sin(2.0 * PI * 24.0 * (i.toDouble() / sr))
-            val body = (lp + comb) * (0.92 + 0.08 * sub)
-            val e1 = if (i >= d1) (out[i - d1] / 32768.0) * 0.19 else 0.0
-            val e2 = if (i >= d2) deep[i - d2] * 0.09 else 0.0
-            out[i] = (tanh((body + e1 + e2) * 1.42) * 30000.0).toInt().coerceIn(-32767, 32767).toShort()
+            lp = lp * 0.28 + dry * 0.72         // Smooth studio warmth
+            bassLp = bassLp * 0.88 + dry * 0.12 // Rich low-end chest boost
+            val growl = sin(2.0 * PI * 18.0 * (i.toDouble() / sr))
+            val body = (lp + bassLp * 0.55) * (0.95 + 0.05 * growl)
+            val r1 = if (i >= d1) (out[i - d1] / 32768.0) * 0.18 else 0.0
+            val r2 = if (i >= d2) deep[i - d2] * 0.11 else 0.0
+            val r3 = if (i >= d3) deep[i - d3] * 0.05 else 0.0
+            out[i] = (tanh((body + r1 + r2 + r3) * 1.55) * 30500.0).toInt().coerceIn(-32767, 32767).toShort()
         }
         playShorts(out, sr); true
     }
@@ -78,14 +80,9 @@ object UltronVoiceFX {
                 .setBufferSizeInBytes(byteCount).setTransferMode(AudioTrack.MODE_STATIC).build()
         } catch (_: Exception) { return }
         activeTrack = track
-        try {
-            track.write(samples, 0, samples.size); track.play()
-            delay((samples.size * 1000L) / sr + 140L)
-        } catch (_: Exception) {}
-        finally {
-            try { track.stop(); track.release() } catch (_: Exception) {}
-            if (activeTrack === track) activeTrack = null
-        }
+        try { track.write(samples, 0, samples.size); track.play(); delay((samples.size * 1000L) / sr + 140L) }
+        catch (_: Exception) {}
+        finally { try { track.stop(); track.release() } catch (_: Exception) {}; if (activeTrack === track) activeTrack = null }
     }
 
     private fun parseWavPcm16(bytes: ByteArray): Pair<ShortArray, Int>? {

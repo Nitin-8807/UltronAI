@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.os.*
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -29,7 +30,7 @@ object AgentState {
     val modelReady = mutableStateOf(false)
     val serviceActive = mutableStateOf(false)
     val liveMicEnabled = mutableStateOf(false)
-    val directMode = mutableStateOf(false) // true = NO wake word needed!
+    val directMode = mutableStateOf(false)
     val keep24x7 = mutableStateOf(true)
     val voiceFxEnabled = mutableStateOf(true)
     val readMessages = mutableStateOf(true)
@@ -43,10 +44,11 @@ object AgentState {
 class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
     companion object {
         private const val CH = "ultron_live_channel"; private const val NID = 707
-        private const val A_STBY = "u.STBY"; private const val A_GOAL = "u.GOAL"; private const val A_LIVE = "u.LIVE"
-        private const val A_WAKE = "u.WAKE"; private const val A_247 = "u.247"; private const val A_MSG = "u.MSG"
-        private const val A_STOP = "u.STOP"; private const val A_ORB = "u.ORB"; private const val A_EXIT = "u.EXIT"
+        private const val A_STBY = "u.STBY"; private const val A_GOAL = "u.GOAL"; private const val A_VISION = "u.VIS"
+        private const val A_LIVE = "u.LIVE"; private const val A_WAKE = "u.WAKE"; private const val A_247 = "u.247"
+        private const val A_MSG = "u.MSG"; private const val A_STOP = "u.STOP"; private const val A_ORB = "u.ORB"; private const val A_EXIT = "u.EXIT"
         private val wakeRx = Regex("""\b(hey\s+|ok\s+|hi\s+|oye\s+|hello\s+)?(ultron|altron|altran|oltron|eltron|all\s*tron|ultra\s*on|ul\s*tron|ultra|jarvis|jar\s*vis)\b""", RegexOption.IGNORE_CASE)
+        private val hindiRx = Regex("""[\u0900-\u097F]""")
 
         fun startStandby(c: Context, autoStartLive: Boolean = false) = ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_STBY; putExtra("auto", autoStartLive) })
         fun sendGoal(c: Context, g: String) = ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_GOAL; putExtra("g", g) })
@@ -68,41 +70,62 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
     private lateinit var loop: AgentLoop
     private lateinit var orb: FloatingOrb
     private lateinit var vosk: VoskWakeEngine
+    private lateinit var audioManager: AudioManager
     private var cpuWl: PowerManager.WakeLock? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private val waiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     @Volatile private var lastWake = 0L
+    @Volatile private var lastAutoFinish = 0L
     @Volatile private var hdRec = false
     private var speaking = false
     private var liveConvoUntil = 0L
 
-    // Auto-watchdog keeps wake/direct listening alive reliably!
+    // Anti-Loop Watchdog: pauses DIRECT mic when YouTube/Reels/Music is playing!
     private val watchdog = object : Runnable {
         override fun run() {
-            if (AgentState.liveMicEnabled.value && !speaking && !AgentState.busy.value && !hdRec) {
-                if (AgentState.directMode.value || System.currentTimeMillis() < liveConvoUntil) {
-                    triggerHd(autoFollow = true, waitMs = 6000L)
+            val now = System.currentTimeMillis()
+            val mediaActive = try { audioManager.isMusicActive } catch (_: Exception) { false }
+            if (AgentState.liveMicEnabled.value && !speaking && !AgentState.busy.value && !hdRec && (now - lastAutoFinish > 2500L)) {
+                val wantDirect = (AgentState.directMode.value && !mediaActive) || (now < liveConvoUntil && !mediaActive)
+                if (wantDirect) {
+                    triggerHd(autoFollow = true, waitMs = 5500L)
                 } else if (!vosk.isRunning() && VoskModelManager.isReady(applicationContext)) {
                     restartVosk()
                 }
             }
-            mh.postDelayed(this, 3500L)
+            mh.postDelayed(this, 3800L)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        audioManager = getSystemService(AudioManager::class.java)
         loop = AgentLoop(applicationContext); tts = TextToSpeech(this, this)
         getSystemService(NotificationManager::class.java)?.createNotificationChannel(NotificationChannel(CH, "ULTRON Live", NotificationManager.IMPORTANCE_LOW))
         AgentState.keep24x7.value = BrainStorage.loadKeep24x7(this)
         AgentState.voiceFxEnabled.value = BrainStorage.loadVoiceFx(this)
         AgentState.readMessages.value = BrainStorage.loadReadMsgs(this)
         AgentState.modelReady.value = VoskModelManager.isReady(this)
-        orb = FloatingOrb(applicationContext, { triggerHd(false, 4500L) }, { cancelTask() })
+
+        orb = FloatingOrb(
+            context = applicationContext,
+            onSingleTap = { bargeInAndTalk() },
+            onSendChat = { txt -> AgentState.logs.add("YOU (ORB): $txt"); handleGoal(txt, null, false) },
+            onAskVision = { AgentState.logs.add("YOU (EYE): Explain this screen"); handleGoal("Look closely at this screen screenshot and explain/help concisely in natural Hinglish.", null, true) },
+            onStopTask = { cancelTask() }
+        )
         vosk = VoskWakeEngine(applicationContext, { mh.post { onWake() } }, { s -> mh.post { if (wakeRx.containsMatchIn(s)) onWake() } }, { e -> mh.post { AgentState.logs.add("WAKE: $e") } })
         syncWl()
         mh.postDelayed(watchdog, 4000L)
+    }
+
+    /** ChatGPT-Live style barge-in: cuts Ultron's voice instantly and listens! */
+    private fun bargeInAndTalk() {
+        if (speaking || AgentState.busy.value) cancelTask()
+        liveConvoUntil = System.currentTimeMillis() + 45_000L
+        wakeScreen()
+        triggerHd(false, 4800L)
     }
 
     @SuppressLint("WakelockTimeout")
@@ -119,11 +142,20 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
         try { val pm = getSystemService(PowerManager::class.java) ?: return; if (!pm.isInteractive) pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "UltronOS::Scr").acquire(6000L) } catch (_: Exception) {}
     }
 
+    private fun selectBestVoice(preferHindi: Boolean) {
+        try {
+            val targetLang = if (preferHindi) "hi" else "en"
+            val match = tts?.voices?.firstOrNull { v ->
+                v.locale.language == targetLang && (v.name.contains("male", true) || v.name.contains("hia", true) || v.name.contains("hid", true) || v.name.contains("end", true) || v.name.contains("ene", true) || v.name.contains("tpd", true))
+            }
+            if (match != null) tts?.voice = match else tts?.language = Locale(targetLang, "IN")
+        } catch (_: Exception) {}
+    }
+
     override fun onInit(st: Int) {
         if (st == TextToSpeech.SUCCESS) {
-            tts?.language = Locale("en", "IN")
-            try { tts?.voices?.firstOrNull { v -> v.locale.language == "en" && (v.name.contains("end", true) || v.name.contains("ene", true) || v.name.contains("male", true) || v.name.contains("tpd", true)) }?.let { tts?.voice = it } } catch (_: Exception) {}
-            tts?.setPitch(0.76f); tts?.setSpeechRate(1.02f)
+            selectBestVoice(preferHindi = false)
+            tts?.setPitch(0.76f); tts?.setSpeechRate(0.90f)
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) = Unit
                 override fun onDone(id: String?) { id?.let { waiters.remove(it)?.complete(true) } }
@@ -159,12 +191,12 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
 
     private fun onWake() {
         val now = System.currentTimeMillis()
-        if (hdRec || speaking || AgentState.busy.value || now - lastWake < 2200L) return
+        if (hdRec || speaking || AgentState.busy.value || now - lastWake < 2600L) return
         lastWake = now; liveConvoUntil = now + 45_000L
-        wakeScreen(); AgentState.logs.add("WAKE: 'Ultron' detected!"); triggerHd(false, 4500L)
+        wakeScreen(); AgentState.logs.add("WAKE: 'Ultron' detected!"); triggerHd(false, 4800L)
     }
 
-    private fun triggerHd(autoFollow: Boolean, waitMs: Long = 4500L) {
+    private fun triggerHd(autoFollow: Boolean, waitMs: Long = 4800L) {
         if (hdRec || AgentState.busy.value || speaking || !hasMic()) return
         hdRec = true; AgentState.recordingHd.value = true; vosk.stop(); updateUi(); goFg("Listening HD..."); orb.show()
         scope.launch {
@@ -174,12 +206,12 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
                 hdRec = false; AgentState.recordingHd.value = false
                 if (wav == null) { restartVosk(); return@launch }
                 val cfg = BrainStorage.load(applicationContext)
-                if (cfg.provider == "GEMINI") handleGoal("", wav)
+                if (cfg.provider == "GEMINI") handleGoal("", wav, false)
                 else {
                     AgentState.status.value = "TRANSCRIBE"; setOrb(OrbState.THINKING)
                     val heard = try { BrainClient.transcribeGroqWhisper(cfg, wav) } catch (e: Exception) { AgentState.logs.add("STT ERR: ${e.message}"); restartVosk(); return@launch }
                     if (heard.isBlank()) { restartVosk(); return@launch }
-                    AgentState.logs.add("HEARD: $heard"); handleGoal(heard, null)
+                    AgentState.logs.add("HEARD: $heard"); handleGoal(heard, null, false)
                 }
             } catch (e: Exception) { hdRec = false; AgentState.recordingHd.value = false; AgentState.logs.add("REC ERR: ${e.message}"); restartVosk() }
         }
@@ -188,9 +220,10 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
     private fun restartVosk() {
         updateUi(); syncWl()
         if (!AgentState.liveMicEnabled.value || speaking || AgentState.busy.value || hdRec || !hasMic()) return
-        if (AgentState.directMode.value || System.currentTimeMillis() < liveConvoUntil) return // Watchdog handles direct convo!
+        val mediaActive = try { audioManager.isMusicActive } catch (_: Exception) { false }
+        if ((AgentState.directMode.value || System.currentTimeMillis() < liveConvoUntil) && !mediaActive) return
         if (!VoskModelManager.isReady(this)) return
-        scope.launch { if (vosk.start()) { updateUi(); updateNotif("WAKE ON — Say 'Ultron'") } }
+        scope.launch { if (vosk.start()) { updateUi(); updateNotif(if (mediaActive) "MEDIA PLAYING — Say 'Ultron'" else "WAKE ON — Say 'Ultron'") } }
     }
 
     private fun enableWake() {
@@ -206,11 +239,11 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
             }
             AgentState.liveMicEnabled.value = true; syncWl()
             if (AgentState.directMode.value) {
-                AgentState.logs.add("DIRECT MODE ON — Bina 'Ultron' bole seedha baat karo!")
-                updateUi(); speak("Direct mode on. Bolo bhai, kya scene hai?")
+                AgentState.logs.add("DIRECT ON (auto-pauses during YouTube/Reels!)")
+                updateUi(); speak("Direct mode on hai. Bol bhai, kya karna hai?")
             } else if (vosk.start()) {
-                AgentState.logs.add("WAKE MODE READY!")
-                updateUi(); speak("Haan bhai, online hoon. Ultron bolke bula lena.")
+                AgentState.logs.add("WAKE READY — Double-tap or hold Orb for mini chat!")
+                updateUi(); speak("Ultron online. Jab zaroorat ho, bula lena.")
             } else { AgentState.liveMicEnabled.value = false; syncWl(); updateUi() }
         }
     }
@@ -223,36 +256,39 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
         scope.launch {
             speaking = true; vosk.stop(); updateUi()
             try {
-                val clean = txt.take(360); val id = "u_${System.currentTimeMillis()}"
+                val clean = txt.take(380); val id = "u_${System.currentTimeMillis()}"
+                selectBestVoice(preferHindi = hindiRx.containsMatchIn(clean))
+                tts?.setSpeechRate(if (AgentState.voiceFxEnabled.value) 0.90f else 1.0f)
                 if (AgentState.voiceFxEnabled.value) {
                     val f = File(cacheDir, "u_tmp.wav"); if (f.exists()) f.delete()
                     val d = CompletableDeferred<Boolean>(); waiters[id] = d
-                    val ok = if (tts?.synthesizeToFile(clean, null, f, id) == TextToSpeech.SUCCESS) withTimeoutOrNull(8000L) { d.await() } == true else false
+                    val ok = if (tts?.synthesizeToFile(clean, null, f, id) == TextToSpeech.SUCCESS) withTimeoutOrNull(9000L) { d.await() } == true else false
                     waiters.remove(id)
                     if (ok && UltronVoiceFX.playWithUltronFx(f)) { f.delete(); return@launch }
                 }
                 val d = CompletableDeferred<Boolean>(); waiters[id] = d
                 tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, id)
-                withTimeoutOrNull(12000L) { d.await() }; waiters.remove(id)
+                withTimeoutOrNull(13000L) { d.await() }; waiters.remove(id)
             } finally {
                 speaking = false
                 if (keepConvo) liveConvoUntil = System.currentTimeMillis() + 45_000L
                 updateUi()
-                if ((AgentState.directMode.value || System.currentTimeMillis() < liveConvoUntil) && AgentState.liveMicEnabled.value && !AgentState.busy.value) {
-                    delay(420); triggerHd(autoFollow = true, waitMs = 6000L)
+                val mediaActive = try { audioManager.isMusicActive } catch (_: Exception) { false }
+                if (!mediaActive && (AgentState.directMode.value || System.currentTimeMillis() < liveConvoUntil) && AgentState.liveMicEnabled.value && !AgentState.busy.value) {
+                    delay(450); triggerHd(autoFollow = true, waitMs = 6000L)
                 } else restartVosk()
             }
         }
     }
 
-    private fun handleGoal(goal: String, wav: ByteArray?) {
+    private fun handleGoal(goal: String, wav: ByteArray?, forceVision: Boolean) {
         vosk.stop(); job?.cancel(); AgentState.busy.value = true; updateUi(); updateNotif("Thinking...")
         val att = AgentState.pendingAttachment.value
         if (att != null) AgentState.pendingAttachment.value = null
         job = scope.launch {
             var heard = goal; var reply = ""; var spoke = false
             try {
-                reply = loop.run(BrainStorage.load(applicationContext), goal, wav, att, AgentState.recentChat.toList(),
+                reply = loop.run(BrainStorage.load(applicationContext), goal, wav, forceVision, att, AgentState.recentChat.toList(),
                     { h -> heard = h; AgentState.logs.add("HEARD: $h") },
                     { l -> AgentState.logs.add(l); updateNotif(l.take(90)) },
                     { cmd ->
@@ -264,7 +300,8 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
                         if (m.isNotBlank()) {
                             spoke = true
                             Toast.makeText(applicationContext, "ULTRON: $m", Toast.LENGTH_SHORT).show()
-                            val keepWindow = AgentState.liveMicEnabled.value && (AgentState.directMode.value || System.currentTimeMillis() < liveConvoUntil)
+                            val mediaActive = try { audioManager.isMusicActive } catch (_: Exception) { false }
+                            val keepWindow = !mediaActive && AgentState.liveMicEnabled.value && (AgentState.directMode.value || System.currentTimeMillis() < liveConvoUntil)
                             speak(m, keepConvo = keepWindow)
                         }
                     })
@@ -272,7 +309,7 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
                     AgentState.recentChat.add(ChatTurn(true, heard)); AgentState.recentChat.add(ChatTurn(false, reply))
                     while (AgentState.recentChat.size > 12) AgentState.recentChat.removeAt(0)
                 }
-            } finally { AgentState.busy.value = false; updateUi(); if (!spoke && !speaking) restartVosk() }
+            } finally { lastAutoFinish = System.currentTimeMillis(); AgentState.busy.value = false; updateUi(); if (!spoke && !speaking) restartVosk() }
         }
     }
 
@@ -289,18 +326,18 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
             A_STOP -> { liveConvoUntil = 0L; cancelTask(); updateNotif("Stopped — Active") }
             A_ORB -> orb.show()
             A_247 -> syncWl()
-            A_STBY -> { goFg("Say 'Ultron' or tap Orb"); orb.show(); updateUi(); if (intent.getBooleanExtra("auto", false)) enableWake() }
-            A_WAKE -> { liveConvoUntil = System.currentTimeMillis() + 45_000L; wakeScreen(); triggerHd(false, 4500L) }
+            A_STBY -> { goFg("Say 'Ultron' • 2x Tap Orb = Chat"); orb.show(); updateUi(); if (intent.getBooleanExtra("auto", false)) enableWake() }
+            A_WAKE -> bargeInAndTalk()
             A_MSG -> {
                 val snd = intent.getStringExtra("snd").orEmpty(); val txt = intent.getStringExtra("txt").orEmpty(); val app = intent.getStringExtra("app").orEmpty()
                 if (snd.isNotBlank() && !AgentState.busy.value && !hdRec && !speaking) {
                     wakeScreen(); goFg("Msg from $snd"); orb.show(); AgentState.logs.add("MSG [$app] $snd: $txt")
-                    // Speaks ONCE cleanly — no infinite chatter loop!
-                    speak("Arre sun, $snd ka $app message aaya hai: ${txt.take(80)}. Reply bhejna hai?", keepConvo = false)
+                    speak("Sun, $snd ka $app message aaya hai: ${txt.take(80)}. Reply karoon?", keepConvo = false)
                 }
             }
             A_LIVE -> if (intent.getBooleanExtra("on", !AgentState.liveMicEnabled.value)) enableWake() else { AgentState.liveMicEnabled.value = false; liveConvoUntil = 0L; VoiceRecorder.abort(); vosk.stop(); syncWl(); updateUi() }
-            A_GOAL -> { val g = intent.getStringExtra("g").orEmpty(); if (g.isNotBlank()) { goFg("Working: $g"); orb.show(); handleGoal(g, null) } }
+            A_GOAL -> { val g = intent.getStringExtra("g").orEmpty(); if (g.isNotBlank()) { goFg("Working: $g"); orb.show(); handleGoal(g, null, false) } }
+            A_VISION -> { goFg("Looking at screen..."); orb.show(); handleGoal("Look at this screen and help concisely.", null, true) }
         }
         return START_STICKY
     }

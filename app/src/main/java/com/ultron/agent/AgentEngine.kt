@@ -2,6 +2,9 @@ package com.ultron.agent
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
@@ -26,28 +29,79 @@ fun parseAgentAction(raw: String): AgentAction {
 }
 
 object AppLauncher {
-    fun launchByNameOrPkg(ctx: Context, query: String): Pair<Boolean, String> {
+    fun findPackage(ctx: Context, query: String): Pair<String, String>? {
         val pm = ctx.packageManager; val q = query.trim().lowercase()
-        pm.getLaunchIntentForPackage(query.trim())?.let { it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(it); return true to "OK: launched $query" }
+        pm.getLaunchIntentForPackage(query.trim())?.let { return query.trim() to query.trim() }
         val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
-        var exact: String? = null; var partial: Pair<String, String>? = null
+        var partial: Pair<String, String>? = null
         for (ri in apps) {
             val pkg = ri.activityInfo.packageName; val lbl = ri.loadLabel(pm).toString().trim()
-            if (lbl.lowercase() == q) { exact = pkg; break }
+            if (lbl.lowercase() == q) return pkg to lbl
             if (partial == null && (lbl.lowercase().contains(q) || pkg.lowercase().contains(q))) partial = pkg to lbl
         }
-        val pkg = exact ?: partial?.first ?: return false to "FAILED: '$query' not found"
-        val intent = pm.getLaunchIntentForPackage(pkg) ?: return false to "FAILED: cannot open $pkg"
+        return partial
+    }
+
+    fun launchByNameOrPkg(ctx: Context, query: String): Pair<Boolean, String> {
+        val found = findPackage(ctx, query) ?: return false to "FAILED: '$query' not found"
+        val intent = ctx.packageManager.getLaunchIntentForPackage(found.first) ?: return false to "FAILED: cannot open ${found.first}"
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(intent)
-        return true to "OK: launched ${partial?.second ?: query}"
+        return true to "OK: launched ${found.second}"
     }
 }
 
 class ActionExecutor(private val ctx: Context) {
+    private fun openSafe(vararg intents: Intent): String {
+        for (i in intents) {
+            try { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(i); return "OK: opened settings — toggle the switch via click_node!" }
+            catch (_: Exception) {}
+        }
+        return "FAILED: could not open settings"
+    }
+
     suspend fun execute(act: AgentAction, useRoot: Boolean, onConfirmRoot: suspend (String) -> Boolean): String {
         val a = PhoneAccessibilityService.instance; val (w, h) = a?.screenSize() ?: (1080 to 2400)
         return when (act.action) {
-            "launch_app" -> { val n = act.appName ?: act.text ?: return "ERR: missing appName"; val (ok, m) = AppLauncher.launchByNameOrPkg(ctx, n); if (!ok && useRoot) RootController.launchPackage(n).fold({ "OK (root): launched $n" }, { m }) else m }
+            "launch_app" -> { val n = act.appName ?: act.text ?: return "ERR"; val (ok, m) = AppLauncher.launchByNameOrPkg(ctx, n); if (!ok && useRoot) RootController.launchPackage(n).fold({ "OK (root): launched $n" }, { m }) else m }
+            "uninstall_app" -> {
+                val n = act.appName ?: act.text ?: return "ERR: missing appName"
+                val found = AppLauncher.findPackage(ctx, n) ?: return "FAILED: app '$n' not found"
+                if (useRoot) {
+                    if (!onConfirmRoot("pm uninstall ${found.first}")) return "CANCELLED"
+                    RootController.exec("pm uninstall ${found.first}").fold({ "OK (root): uninstalled ${found.second}" }, { "ERR: ${it.message}" })
+                } else {
+                    try {
+                        val del = Intent(Intent.ACTION_DELETE, Uri.parse("package:${found.first}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        ctx.startActivity(del)
+                        "OK: opened uninstall popup for ${found.second} — click OK/Uninstall if confirmed"
+                    } catch (e: Exception) { "ERR: ${e.message}" }
+                }
+            }
+            "wifi_on" -> if (useRoot) RootController.setWifi(true).fold({ "OK (root): WiFi ON" }, { "ERR" })
+                else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) openSafe(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY), Intent(Settings.ACTION_WIFI_SETTINGS))
+                else openSafe(Intent(Settings.ACTION_WIFI_SETTINGS))
+            "wifi_off" -> if (useRoot) RootController.setWifi(false).fold({ "OK (root): WiFi OFF" }, { "ERR" })
+                else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) openSafe(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY), Intent(Settings.ACTION_WIFI_SETTINGS))
+                else openSafe(Intent(Settings.ACTION_WIFI_SETTINGS))
+            "data_on" -> if (useRoot) RootController.setData(true).fold({ "OK (root): Data ON" }, { "ERR" })
+                else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) openSafe(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY), Intent(Settings.ACTION_DATA_USAGE_SETTINGS))
+                else openSafe(Intent(Settings.ACTION_DATA_USAGE_SETTINGS))
+            "data_off" -> if (useRoot) RootController.setData(false).fold({ "OK (root): Data OFF" }, { "ERR" })
+                else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) openSafe(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY), Intent(Settings.ACTION_DATA_USAGE_SETTINGS))
+                else openSafe(Intent(Settings.ACTION_DATA_USAGE_SETTINGS))
+            "bluetooth_on" -> if (useRoot) RootController.setBluetooth(true).fold({ "OK (root): BT ON" }, { "ERR" })
+                else openSafe(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+            "bluetooth_off" -> if (useRoot) RootController.setBluetooth(false).fold({ "OK (root): BT OFF" }, { "ERR" })
+                else openSafe(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+            "hotspot_on", "hotspot_off" -> {
+                openSafe(
+                    Intent().setClassName("com.android.settings", "com.android.settings.TetherSettings"),
+                    Intent("android.settings.TETHER_SETTINGS"),
+                    Intent(Settings.ACTION_WIRELESS_SETTINGS),
+                    Intent(Settings.ACTION_SETTINGS)
+                )
+            }
+            "quick_settings" -> if (a?.openQuickSettings() == true) "OK: quick settings opened" else "FAILED"
             "click_node" -> { val id = act.nodeId ?: return "ERR"; if (a?.clickNode(id) == true) "OK: clicked [$id]" else "FAILED: click [$id]" }
             "tap" -> { val x = act.x ?: return "ERR"; val y = act.y ?: return "ERR"; if (useRoot) RootController.tap(x, y).fold({ "OK (root): tap" }, { "ERR" }) else if (a?.tap(x.toFloat(), y.toFloat()) == true) "OK: tap" else "FAILED: a11y off" }
             "type" -> {
@@ -63,33 +117,28 @@ class ActionExecutor(private val ctx: Context) {
             "home" -> if (useRoot) RootController.keyEvent(3).fold({ "OK: home" }, { "ERR" }) else if (a?.goHome() == true) "OK: home" else "FAILED"
             "recents" -> if (useRoot) RootController.keyEvent(187).fold({ "OK: recents" }, { "ERR" }) else if (a?.openRecents() == true) "OK: recents" else "FAILED"
             "notifications" -> if (a?.openNotifications() == true) "OK: notifications" else "FAILED"
-            "wifi_on" -> if (useRoot) RootController.setWifi(true).fold({ "OK: WiFi ON" }, { "ERR" }) else "FAILED: Root needed"
-            "wifi_off" -> if (useRoot) RootController.setWifi(false).fold({ "OK: WiFi OFF" }, { "ERR" }) else "FAILED: Root needed"
-            "data_on" -> if (useRoot) RootController.setData(true).fold({ "OK: Data ON" }, { "ERR" }) else "FAILED: Root needed"
-            "data_off" -> if (useRoot) RootController.setData(false).fold({ "OK: Data OFF" }, { "ERR" }) else "FAILED: Root needed"
-            "bluetooth_on" -> if (useRoot) RootController.setBluetooth(true).fold({ "OK: BT ON" }, { "ERR" }) else "FAILED: Root needed"
-            "bluetooth_off" -> if (useRoot) RootController.setBluetooth(false).fold({ "OK: BT OFF" }, { "ERR" }) else "FAILED: Root needed"
             "root_shell" -> {
-                if (!useRoot) return "FAILED: Root off"
+                if (!useRoot) return "INFO: Non-root device — use Settings/Accessibility actions instead."
                 val cmd = act.command ?: return "ERR"
                 if (SafetyGuard.isDangerous(cmd)) return "BLOCKED: dangerous cmd"
                 if (!onConfirmRoot(cmd)) return "CANCELLED"
                 RootController.exec(cmd).fold({ "OK (root): ${it.take(300)}" }, { "ERR: ${it.message}" })
             }
-            "wait" -> { delay(1100); "OK: waited" }
+            "wait" -> { delay(1000); "OK: waited" }
             else -> "UNKNOWN: ${act.action}"
         }
     }
 }
 
-class AgentLoop(private val ctx: Context, private val maxSteps: Int = 12) {
+class AgentLoop(private val ctx: Context, private val maxSteps: Int = 10) {
     private val exec = ActionExecutor(ctx)
     @Volatile private var cancelled = false
     fun stop() { cancelled = true }
 
     suspend fun run(
-        config: BrainConfig, initialGoal: String, initialAudioWav: ByteArray?, attachment: UltronAttachment?,
-        recentChat: List<ChatTurn>, onHeard: (String) -> Unit, onLog: (String) -> Unit,
+        config: BrainConfig, initialGoal: String, initialAudioWav: ByteArray?, forceVision: Boolean,
+        attachment: UltronAttachment?, recentChat: List<ChatTurn>,
+        onHeard: (String) -> Unit, onLog: (String) -> Unit,
         onConfirmRoot: suspend (String) -> Boolean, onFinishSpeak: (String) -> Unit
     ): String {
         cancelled = false
@@ -100,11 +149,16 @@ class AgentLoop(private val ctx: Context, private val maxSteps: Int = 12) {
 
         for (step in 1..maxSteps) {
             if (cancelled) { onLog("STOPPED."); return "Stopped." }
-            val screen = PhoneAccessibilityService.instance?.dumpScreen() ?: "ACCESSIBILITY_OFF"
+            val a11y = PhoneAccessibilityService.instance
+            val screen = a11y?.dumpScreen() ?: "ACCESSIBILITY_OFF"
+            val needShot = forceVision || (step == 1 && (screen.contains("(No readable UI nodes)") || goal.contains("screen", true) || goal.contains("dekh", true) || goal.contains("what", true) || goal.contains("kya hai", true)))
+            val shotB64 = if (needShot && config.provider == "GEMINI" && !locked) a11y?.captureScreenshotBase64() else null
+            if (shotB64 != null && step == 1) onLog("EYE: Live screen captured (Skydive vision).")
+
             val raw = try {
-                BrainClient.decideAction(config, goal, wav, att, screen, history, recentChat, UltronMemory.formatForPrompt(ctx), MessageInbox.formatForPrompt(), rootAvail, locked)
+                BrainClient.decideAction(config, goal, wav, shotB64, att, screen, history, recentChat, UltronMemory.formatForPrompt(ctx), MessageInbox.formatForPrompt(), rootAvail, locked)
             } catch (e: Exception) {
-                onLog("ERROR: ${e.message}"); onFinishSpeak("Net ya API thoda slow hai, dubara bol bhai."); return ""
+                onLog("ERROR: ${e.message}"); onFinishSpeak("Network thoda slow hai, ek second baad dubara bol."); return ""
             }
             wav = null; att = null
             val act = try { parseAgentAction(raw) } catch (_: Exception) {
@@ -118,27 +172,31 @@ class AgentLoop(private val ctx: Context, private val maxSteps: Int = 12) {
             when (act.action) {
                 "reply" -> {
                     val m = act.message.orEmpty()
-                    if (m.isBlank()) return "" // Pure silence/noise ignored cleanly!
+                    if (m.isBlank()) return ""
                     onLog("ULTRON: $m"); onFinishSpeak(m); return m
                 }
                 "reply_message" -> {
                     val res = MessageInbox.sendReply(ctx, act.sender, act.text ?: act.message ?: return "")
                     onLog("  ↳ $res")
-                    val sp = if (res.startsWith("OK")) (act.message ?: "Bhej diya bhai.") else "Reply fail hua, MSG check kar."
+                    val sp = if (res.startsWith("OK")) (act.message ?: "Bhej diya.") else "Reply fail hua, MSG check kar."
                     onFinishSpeak(sp); return sp
                 }
                 "dismiss_message" -> { MessageInbox.dismissLatest(); val sp = act.message ?: "Chhod diya."; onLog("ULTRON: $sp"); onFinishSpeak(sp); return sp }
-                "done" -> { val m = act.message ?: "Ho gaya bhai."; onLog("DONE: $m"); onFinishSpeak(m); return m }
-                "ask_user" -> { val m = act.message ?: "Confirm kar bhai."; onLog("ASK: $m"); onFinishSpeak(m); return m }
+                "done" -> { val m = act.message ?: "Ho gaya."; onLog("DONE: $m"); onFinishSpeak(m); return m }
+                "ask_user" -> { val m = act.message ?: "Confirm kar."; onLog("ASK: $m"); onFinishSpeak(m); return m }
                 else -> {
                     onLog("[$step] ${act.thought} -> ${act.action}")
                     val res = exec.execute(act, rootAvail, onConfirmRoot)
                     onLog("  ↳ $res")
                     history.add("Step $step: ${act.action}(${act.appName ?: act.nodeId}) => $res")
-                    delay(if (act.action == "launch_app") 1300 else 650)
+                    // Stop immediately after single scroll/next so playlists/reels never run away!
+                    if (act.action in setOf("scroll_down", "scroll_up", "swipe") && goal.lowercase().let { it.contains("next") || it.contains("scroll") || it.contains("agla") || it.contains("neeche") || it.contains("upar") }) {
+                        onFinishSpeak("Done."); return "Done."
+                    }
+                    delay(if (act.action in setOf("launch_app", "hotspot_on", "hotspot_off", "wifi_on", "wifi_off", "data_on", "data_off", "bluetooth_on", "bluetooth_off", "uninstall_app")) 1350 else 700)
                 }
             }
         }
-        onLog("Max steps reached."); onFinishSpeak("Max steps ho gaye, bol kya karein."); return "Max steps"
+        onLog("Max steps reached."); onFinishSpeak("Ho gaya itna, batao aage kya karun."); return "Max steps"
     }
 }
