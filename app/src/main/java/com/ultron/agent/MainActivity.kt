@@ -11,7 +11,6 @@ import android.os.Bundle
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -38,43 +37,44 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import java.util.Locale
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private val ctrlEnabled = mutableStateOf(false)
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private lateinit var agentLoop: AgentLoop
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         tts = TextToSpeech(this, this)
-        agentLoop = AgentLoop(applicationContext)
 
         val memInfo = ActivityManager.MemoryInfo()
         getSystemService(ActivityManager::class.java)?.getMemoryInfo(memInfo)
         val ramGb = (memInfo.totalMem / (1024.0 * 1024.0 * 1024.0)).let { "%.1f".format(it) }
         val deviceInfo = "${Build.MANUFACTURER.uppercase()} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} | ${ramGb}GB"
 
+        if (AgentState.logs.isEmpty()) {
+            AgentState.logs.add("ULTRON OS v0.3.5 — ANTI-KILL SERVICE READY")
+            AgentState.logs.add("Device: $deviceInfo")
+            AgentState.logs.add("1) SET KEY  2) ENABLE CTRL  3) NO KILL (Battery)")
+        }
+
         setContent {
-            UltronLevel3Screen(
+            UltronLevel35Screen(
                 deviceInfo = deviceInfo,
                 ctrlEnabled = ctrlEnabled.value,
                 openA11ySettings = {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 },
-                appScope = appScope,
-                agentLoop = agentLoop,
+                openBatterySettings = {
+                    try {
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    } catch (_: Exception) {
+                        startActivity(Intent(Settings.ACTION_SETTINGS))
+                    }
+                },
                 speak = { text -> speakOut(text) },
-                stopSpeak = { tts?.stop() },
-                showToast = { msg ->
-                    Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
-                }
+                stopSpeak = { tts?.stop() }
             )
         }
     }
@@ -100,8 +100,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
-        agentLoop.stop()
-        appScope.cancel()
         tts?.stop()
         tts?.shutdown()
         super.onDestroy()
@@ -110,35 +108,41 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun UltronLevel3Screen(
+fun UltronLevel35Screen(
     deviceInfo: String,
     ctrlEnabled: Boolean,
     openA11ySettings: () -> Unit,
-    appScope: CoroutineScope,
-    agentLoop: AgentLoop,
+    openBatterySettings: () -> Unit,
     speak: (String) -> Unit,
-    stopSpeak: () -> Unit,
-    showToast: (String) -> Unit
+    stopSpeak: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
     var config by remember { mutableStateOf(BrainStorage.load(context)) }
     var showSettings by remember { mutableStateOf(false) }
     var voiceEnabled by remember { mutableStateOf(true) }
     var agentMode by remember { mutableStateOf(true) }
-    var busy by remember { mutableStateOf(false) }
+    var chatBusy by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
 
     val history = remember { mutableStateListOf<ChatTurn>() }
-    val logs = remember {
-        mutableStateListOf(
-            "ULTRON OS v0.3 — HUMAN CONTROL READY",
-            "Device: $deviceInfo",
-            if (config.apiKey.isBlank()) "1) Tap SET KEY to add Gemini/Groq key."
-            else "Brain Ready: ${config.provider} (${config.model})",
-            "2) Tap CTRL pill to turn ON Screen Control."
-        )
+    val logs = AgentState.logs
+    val busy = AgentState.busy.value || chatBusy
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     fun submitGoal(rawText: String) {
@@ -146,26 +150,12 @@ fun UltronLevel3Screen(
         if (msg.isBlank() || busy) return
         input = ""
         logs.add("YOU: $msg")
-        busy = true
 
         if (agentMode) {
-            appScope.launch {
-                try {
-                    agentLoop.run(
-                        config = config,
-                        goal = msg,
-                        onLog = { line -> logs.add(line) },
-                        onFinishSpeak = { reply ->
-                            showToast("ULTRON: $reply")
-                            if (voiceEnabled) speak(reply)
-                        }
-                    )
-                } finally {
-                    busy = false
-                }
-            }
+            AgentForegroundService.startGoal(context, msg, voiceEnabled)
         } else {
-            appScope.launch {
+            chatBusy = true
+            scope.launch {
                 try {
                     val reply = BrainClient.askChat(config, history.toList(), msg)
                     history.add(ChatTurn(true, msg))
@@ -175,7 +165,7 @@ fun UltronLevel3Screen(
                 } catch (e: Exception) {
                     logs.add("ERROR: ${e.message ?: "Network error"}")
                 } finally {
-                    busy = false
+                    chatBusy = false
                 }
             }
         }
@@ -268,10 +258,14 @@ fun UltronLevel3Screen(
                 }
             )
             AssistChip(
+                onClick = openBatterySettings,
+                label = { Text("NO KILL", color = Color(0xFF38BDF8), fontSize = 11.sp) }
+            )
+            AssistChip(
                 onClick = { agentMode = !agentMode },
                 label = {
                     Text(
-                        if (agentMode) "MODE: AGENT" else "MODE: CHAT",
+                        if (agentMode) "AGENT" else "CHAT",
                         color = if (agentMode) Color(0xFFFF9500) else Color(0xFF00E5FF),
                         fontSize = 11.sp
                     )
@@ -300,8 +294,7 @@ fun UltronLevel3Screen(
             )
         }
 
-        // Core Orb
-        Box(modifier = Modifier.size(132.dp), contentAlignment = Alignment.Center) {
+        Box(modifier = Modifier.size(126.dp), contentAlignment = Alignment.Center) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val glow = if (busy) Color(0xAA00E5FF) else Color(0xAAFF2D20)
                 val fade = if (busy) Color(0x2200E5FF) else Color(0x22FF2D20)
@@ -325,7 +318,6 @@ fun UltronLevel3Screen(
             }
         }
 
-        // Feed
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -355,7 +347,6 @@ fun UltronLevel3Screen(
 
         Spacer(Modifier.height(8.dp))
 
-        // Command Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -396,8 +387,8 @@ fun UltronLevel3Screen(
                 ),
                 onClick = {
                     if (busy) {
-                        agentLoop.stop()
-                        busy = false
+                        AgentForegroundService.stopAgent(context)
+                        chatBusy = false
                     } else {
                         submitGoal(input)
                     }
