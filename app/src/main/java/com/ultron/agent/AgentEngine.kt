@@ -15,8 +15,10 @@ data class AgentAction(
     val endX: Int? = null,
     val endY: Int? = null,
     val text: String? = null,
+    val sender: String? = null,
     val pressEnter: Boolean = false,
     val command: String? = null,
+    val learn: String? = null,
     val message: String? = null
 )
 
@@ -50,8 +52,10 @@ fun parseAgentAction(raw: String): AgentAction {
         endX = obj.nullableInt("endX"),
         endY = obj.nullableInt("endY"),
         text = obj.nullableString("text"),
+        sender = obj.nullableString("sender"),
         pressEnter = obj.optBoolean("pressEnter", false),
         command = obj.nullableString("command"),
+        learn = obj.nullableString("learn"),
         message = obj.nullableString("message")
     )
 }
@@ -169,14 +173,12 @@ class ActionExecutor(private val context: Context) {
             "recents" -> if (useRoot) RootController.keyEvent(187).fold({ "OK (root): recents" }, { "ERROR: ${it.message}" })
                 else if (a11y?.openRecents() == true) "OK: recents" else "FAILED: accessibility off"
             "notifications" -> if (a11y?.openNotifications() == true) "OK: notifications" else "FAILED: accessibility off"
-
             "wifi_on" -> if (useRoot) RootController.setWifi(true).fold({ "OK (root): WiFi ON" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
             "wifi_off" -> if (useRoot) RootController.setWifi(false).fold({ "OK (root): WiFi OFF" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
             "data_on" -> if (useRoot) RootController.setData(true).fold({ "OK (root): Data ON" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
             "data_off" -> if (useRoot) RootController.setData(false).fold({ "OK (root): Data OFF" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
             "bluetooth_on" -> if (useRoot) RootController.setBluetooth(true).fold({ "OK (root): Bluetooth ON" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
             "bluetooth_off" -> if (useRoot) RootController.setBluetooth(false).fold({ "OK (root): Bluetooth OFF" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
-
             "root_shell" -> {
                 if (!useRoot) return "FAILED: Root not enabled on this phone"
                 val cmd = act.command ?: return "ERROR: missing command"
@@ -229,8 +231,11 @@ class AgentLoop(
             }
 
             val screen = PhoneAccessibilityService.instance?.dumpScreen() ?: "ACCESSIBILITY_OFF"
+            val memory = UltronMemory.formatForPrompt(context)
+            val msgs = MessageInbox.formatForPrompt()
+
             val raw = try {
-                BrainClient.decideAction(config, goal, screen, history, recentChat, rootAvail)
+                BrainClient.decideAction(config, goal, screen, history, recentChat, memory, msgs, rootAvail)
             } catch (e: Exception) {
                 onLog("ERROR: ${e.message}")
                 val errLine = "Network ya API error aa gaya boss."
@@ -251,12 +256,38 @@ class AgentLoop(
                 continue
             }
 
+            // Self-learning hook!
+            if (!act.learn.isNullOrBlank()) {
+                if (UltronMemory.add(context, act.learn)) {
+                    onLog("LEARNED: ${act.learn}")
+                }
+            }
+
             when (act.action) {
                 "reply" -> {
                     val msg = act.message ?: "Haan boss, sun raha hoon!"
                     onLog("ULTRON: $msg")
                     onFinishSpeak(msg)
                     return msg
+                }
+                "reply_message" -> {
+                    val text = act.text ?: act.message ?: return "Kya reply bhejna hai?"
+                    val res = MessageInbox.sendReply(context, act.sender, text)
+                    onLog("  ↳ $res")
+                    val spoken = if (res.startsWith("OK")) {
+                        act.message ?: "Reply bhej diya boss!"
+                    } else {
+                        "Reply send nahi ho paya. Notification access check karo."
+                    }
+                    onFinishSpeak(spoken)
+                    return spoken
+                }
+                "dismiss_message" -> {
+                    MessageInbox.dismissLatest()
+                    val spoken = act.message ?: "Theek hai, ignore kar diya."
+                    onLog("ULTRON: $spoken")
+                    onFinishSpeak(spoken)
+                    return spoken
                 }
                 "done" -> {
                     val msg = act.message ?: "Ho gaya boss!"

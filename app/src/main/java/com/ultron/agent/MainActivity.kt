@@ -20,6 +20,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -40,6 +41,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val ctrlEnabled = mutableStateOf(false)
     private val overlayEnabled = mutableStateOf(false)
+    private val msgEnabled = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,19 +53,34 @@ class MainActivity : ComponentActivity() {
         val deviceInfo = "${Build.MANUFACTURER.uppercase()} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} | ${ramGb}GB"
 
         if (AgentState.logs.isEmpty()) {
-            AgentState.logs.add("ULTRON OS v0.5 — LIVE MOVIE MODE")
+            AgentState.logs.add("ULTRON OS v0.6 — JARVIS LIVE + SELF-LEARNING")
             AgentState.logs.add("Device: $deviceInfo")
-            AgentState.logs.add("Tap LIVE to talk hands-free! Say 'Ultron' anytime.")
-            AgentState.logs.add("Tap ORB to float a glowing live core over every app.")
+            AgentState.logs.add("Learned facts: ${UltronMemory.load(this).size}")
+            AgentState.logs.add("Enable MSG for WhatsApp read & hands-free reply!")
         }
 
         setContent {
-            UltronLevel5Screen(
+            UltronLevel6Screen(
                 deviceInfo = deviceInfo,
                 ctrlEnabled = ctrlEnabled.value,
                 overlayEnabled = overlayEnabled.value,
+                msgEnabled = msgEnabled.value,
                 openA11ySettings = {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                },
+                openNotifListenerSettings = {
+                    try {
+                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    } catch (_: Exception) {
+                        startActivity(Intent(Settings.ACTION_SETTINGS))
+                    }
+                },
+                openVoiceInputSettings = {
+                    try {
+                        startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                    } catch (_: Exception) {
+                        startActivity(Intent(Settings.ACTION_SETTINGS))
+                    }
                 },
                 openOverlaySettings = {
                     val intent = Intent(
@@ -85,10 +102,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun isNotifListenerOn(): Boolean {
+        val flat = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
+        return flat.contains(packageName)
+    }
+
     override fun onResume() {
         super.onResume()
         ctrlEnabled.value = PhoneAccessibilityService.instance != null
         overlayEnabled.value = Settings.canDrawOverlays(this)
+        msgEnabled.value = isNotifListenerOn()
         AgentState.rootGranted.value = RootController.isGranted()
         if (overlayEnabled.value && AgentState.serviceActive.value) {
             AgentForegroundService.refreshOrb(this)
@@ -98,11 +121,14 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun UltronLevel5Screen(
+fun UltronLevel6Screen(
     deviceInfo: String,
     ctrlEnabled: Boolean,
     overlayEnabled: Boolean,
+    msgEnabled: Boolean,
     openA11ySettings: () -> Unit,
+    openNotifListenerSettings: () -> Unit,
+    openVoiceInputSettings: () -> Unit,
     openOverlaySettings: () -> Unit,
     openBatterySettings: () -> Unit
 ) {
@@ -112,6 +138,7 @@ fun UltronLevel5Screen(
 
     var config by remember { mutableStateOf(BrainStorage.load(context)) }
     var showSettings by remember { mutableStateOf(false) }
+    var showMemory by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
 
     val logs = AgentState.logs
@@ -193,7 +220,7 @@ fun UltronLevel5Screen(
             .padding(14.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
         Text(
             text = "U L T R O N  O S",
             color = coreColor,
@@ -203,7 +230,7 @@ fun UltronLevel5Screen(
         )
         Text(text = deviceInfo, color = Color(0xFF8B949E), fontSize = 10.sp)
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
 
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -215,7 +242,7 @@ fun UltronLevel5Screen(
                     Text(
                         if (config.apiKey.isBlank()) "SET KEY" else config.provider,
                         color = if (config.apiKey.isBlank()) Color(0xFFFFCC00) else Color(0xFF00E5FF),
-                        fontSize = 10.5.sp
+                        fontSize = 10.sp
                     )
                 }
             )
@@ -225,9 +252,23 @@ fun UltronLevel5Screen(
                     Text(
                         if (liveMic) "LIVE: ON" else "LIVE: OFF",
                         color = if (liveMic) Color(0xFF00E5FF) else Color(0xFFFFCC00),
-                        fontSize = 10.5.sp
+                        fontSize = 10.sp
                     )
                 }
+            )
+            AssistChip(
+                onClick = openNotifListenerSettings,
+                label = {
+                    Text(
+                        if (msgEnabled) "MSG: ON" else "MSG",
+                        color = if (msgEnabled) Color(0xFF4ADE80) else Color(0xFFFFCC00),
+                        fontSize = 10.sp
+                    )
+                }
+            )
+            AssistChip(
+                onClick = { showMemory = true },
+                label = { Text("MEM", color = Color(0xFFC084FC), fontSize = 10.sp) }
             )
             AssistChip(
                 onClick = openOverlaySettings,
@@ -235,7 +276,7 @@ fun UltronLevel5Screen(
                     Text(
                         if (overlayEnabled) "ORB: ON" else "ORB",
                         color = if (overlayEnabled) Color(0xFF4ADE80) else Color(0xFF888888),
-                        fontSize = 10.5.sp
+                        fontSize = 10.sp
                     )
                 }
             )
@@ -245,7 +286,7 @@ fun UltronLevel5Screen(
                     Text(
                         if (ctrlEnabled) "CTRL: ON" else "CTRL",
                         color = if (ctrlEnabled) Color(0xFF4ADE80) else Color(0xFFFFCC00),
-                        fontSize = 10.5.sp
+                        fontSize = 10.sp
                     )
                 }
             )
@@ -266,13 +307,13 @@ fun UltronLevel5Screen(
                     Text(
                         if (rootGranted) "ROOT: ON" else "ROOT",
                         color = if (rootGranted) Color(0xFFFF9500) else Color(0xFF888888),
-                        fontSize = 10.5.sp
+                        fontSize = 10.sp
                     )
                 }
             )
             AssistChip(
                 onClick = openBatterySettings,
-                label = { Text("NO KILL", color = Color(0xFF38BDF8), fontSize = 10.5.sp) }
+                label = { Text("NO KILL", color = Color(0xFF38BDF8), fontSize = 10.sp) }
             )
             AssistChip(
                 onClick = { AgentState.voiceEnabled.value = !voiceEnabled },
@@ -280,7 +321,7 @@ fun UltronLevel5Screen(
                     Text(
                         if (voiceEnabled) "VOICE" else "MUTE",
                         color = if (voiceEnabled) Color(0xFF4ADE80) else Color(0xFF888888),
-                        fontSize = 10.5.sp
+                        fontSize = 10.sp
                     )
                 }
             )
@@ -288,16 +329,15 @@ fun UltronLevel5Screen(
                 onClick = {
                     AgentState.recentChat.clear()
                     logs.clear()
-                    logs.add("Memory cleared.")
+                    logs.add("Chat cleared. Learned memory safe in MEM.")
                 },
-                label = { Text("CLR", color = Color(0xFFFF6B6B), fontSize = 10.5.sp) }
+                label = { Text("CLR", color = Color(0xFFFF6B6B), fontSize = 10.sp) }
             )
         }
 
-        // Tap-to-Talk Glowing Core
         Box(
             modifier = Modifier
-                .size(134.dp)
+                .size(126.dp)
                 .clickable { toggleLive() },
             contentAlignment = Alignment.Center
         ) {
@@ -319,20 +359,8 @@ fun UltronLevel5Screen(
                     style = Stroke(width = 2.5f)
                 )
             }
-            Text(
-                AgentState.status.value,
-                color = Color.White,
-                fontSize = 8.5.sp,
-                letterSpacing = 1.4.sp
-            )
+            Text(AgentState.status.value, color = Color.White, fontSize = 8.5.sp, letterSpacing = 1.4.sp)
         }
-
-        Text(
-            text = if (liveMic) "Tap core to mute  •  Say \"Ultron\" anytime!" else "Tap glowing core to go LIVE hands-free",
-            color = Color(0xFF8B949E),
-            fontSize = 10.5.sp,
-            modifier = Modifier.padding(bottom = 8.dp)
-        )
 
         LazyColumn(
             state = listState,
@@ -347,7 +375,9 @@ fun UltronLevel5Screen(
                 val color = when {
                     line.startsWith("YOU") -> Color(0xFF00E5FF)
                     line.startsWith("DONE:") || line.startsWith("ULTRON:") -> Color(0xFFFFD166)
-                    line.startsWith("ERROR:") -> Color(0xFFFF5252)
+                    line.startsWith("LEARNED:") -> Color(0xFFC084FC)
+                    line.startsWith("MSG ") -> Color(0xFF60A5FA)
+                    line.startsWith("ERROR:") || line.startsWith("MIC ") -> Color(0xFFFF5252)
                     line.startsWith("ASK USER:") || line.startsWith("ROOT:") -> Color(0xFFFF9500)
                     line.startsWith("  ↳") -> Color(0xFF4ADE80)
                     else -> Color(0xFFA0AAB8)
@@ -373,7 +403,7 @@ fun UltronLevel5Screen(
                 onValueChange = { input = it },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                placeholder = { Text("Type or just speak 'Ultron'...", fontSize = 12.sp) },
+                placeholder = { Text("Talk, teach, or ask about screen...", fontSize = 12.sp) },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White,
@@ -419,6 +449,7 @@ fun UltronLevel5Screen(
     if (showSettings) {
         SettingsDialog(
             current = config,
+            openVoiceInputSettings = openVoiceInputSettings,
             onDismiss = { showSettings = false },
             onSave = { updated ->
                 config = updated
@@ -428,11 +459,75 @@ fun UltronLevel5Screen(
             }
         )
     }
+
+    if (showMemory) {
+        MemoryDialog(
+            onDismiss = { showMemory = false }
+        )
+    }
+}
+
+@Composable
+fun MemoryDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val facts = remember { mutableStateListOf<String>().apply { addAll(UltronMemory.load(context)) } }
+    var newFact by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("ULTRON Self-Learning Memory") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = newFact,
+                        onValueChange = { newFact = it },
+                        modifier = Modifier.weight(1f),
+                        placeholder = { Text("Teach a rule/fact...", fontSize = 12.sp) },
+                        singleLine = true
+                    )
+                    TextButton(onClick = {
+                        if (UltronMemory.add(context, newFact)) {
+                            facts.add(newFact.trim())
+                            newFact = ""
+                        }
+                    }) { Text("ADD") }
+                }
+                if (facts.isEmpty()) {
+                    Text("No facts learned yet. Just talk naturally to teach ULTRON!", fontSize = 12.sp)
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 240.dp)) {
+                        itemsIndexed(facts) { idx, item ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("• $item", modifier = Modifier.weight(1f), fontSize = 12.sp)
+                                TextButton(onClick = {
+                                    UltronMemory.removeAt(context, idx)
+                                    facts.removeAt(idx)
+                                }) { Text("X", color = Color(0xFFFF5252)) }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("DONE") } },
+        dismissButton = {
+            TextButton(onClick = {
+                UltronMemory.clear(context)
+                facts.clear()
+            }) { Text("CLEAR ALL") }
+        }
+    )
 }
 
 @Composable
 fun SettingsDialog(
     current: BrainConfig,
+    openVoiceInputSettings: () -> Unit,
     onDismiss: () -> Unit,
     onSave: (BrainConfig) -> Unit
 ) {
@@ -483,6 +578,9 @@ fun SettingsDialog(
                         label = { Text("Endpoint URL") },
                         singleLine = true
                     )
+                }
+                TextButton(onClick = openVoiceInputSettings) {
+                    Text("FIX MIC (Select Google Speech Service)")
                 }
             }
         },
