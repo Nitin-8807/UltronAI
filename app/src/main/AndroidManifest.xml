@@ -12,9 +12,6 @@
 
     <queries>
         <intent>
-            <action android:name="android.speech.RecognitionService" />
-        </intent>
-        <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
         <intent>
@@ -37,7 +34,41 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
+
+        <!-- Registers ULTRON in Settings -> Default Digital Assistant App -->
+        <service
+            android:name=".UltronVoiceInteractionService"
+            android:exported="true"
+            android:label="ULTRON"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <meta-data
+                android:name="android.voice_interaction"
+                android:resource="@xml/voice_interaction_service" />
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".UltronVoiceSessionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION" />
+
+        <service
+            android:name=".UltronRecognitionService"
+            android:exported="true"
+            android:label="ULTRON Voice"
+            android:permission="android.permission.BIND_RECOGNITION_SERVICE">
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </service>
 
         <service
             android:name=".AgentForegroundService"
@@ -45,7 +76,7 @@
             android:foregroundServiceType="specialUse|microphone">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Always-on voice AI assistant and phone control agent" />
+                android:value="Always-on silent offline voice assistant and phone control agent" />
         </service>
 
         <service

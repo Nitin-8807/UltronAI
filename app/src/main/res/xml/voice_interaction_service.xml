@@ -1,0 +1,7 @@
+<voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sessionService="com.ultron.agent.UltronVoiceSessionService"
+    android:recognitionService="com.ultron.agent.UltronRecognitionService"
+    android:settingsActivity="com.ultron.agent.MainActivity"
+    android:supportsAssist="true"
+    android:supportsLaunchVoiceAssistFromKeyguard="true"
+    android:supportsLocalInteraction="true" />

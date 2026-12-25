@@ -10,15 +10,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioManager
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.widget.Toast
@@ -40,6 +35,8 @@ object AgentState {
     val logs = mutableStateListOf<String>()
     val recentChat = mutableStateListOf<ChatTurn>()
     val busy = mutableStateOf(false)
+    val downloadingModel = mutableStateOf(false)
+    val modelReady = mutableStateOf(false)
     val serviceActive = mutableStateOf(false)
     val liveMicEnabled = mutableStateOf(false)
     val inLiveConversation = mutableStateOf(false)
@@ -59,6 +56,7 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
         private const val ACTION_STANDBY = "com.ultron.agent.STANDBY"
         private const val ACTION_START_GOAL = "com.ultron.agent.START_GOAL"
         private const val ACTION_TOGGLE_LIVE = "com.ultron.agent.TOGGLE_LIVE"
+        private const val ACTION_WAKE_LIVE = "com.ultron.agent.WAKE_LIVE"
         private const val ACTION_INCOMING_MSG = "com.ultron.agent.INCOMING_MSG"
         private const val ACTION_STOP_TASK = "com.ultron.agent.STOP_TASK"
         private const val ACTION_REFRESH_ORB = "com.ultron.agent.REFRESH_ORB"
@@ -70,7 +68,7 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
         private const val EXTRA_MSG_TEXT = "msg_text"
 
         private val wakeRegex = Regex(
-            """\b(hey\s+|ok\s+|hi\s+|oye\s+|hello\s+)?(ultron|altron|altran|oltron|ultra\s*on|ul\s*tron|jarvis)\b""",
+            """\b(hey\s+|ok\s+|hi\s+|oye\s+|hello\s+)?(ultron|altron|altran|oltron|eltron|all\s*tron|ultra\s*on|ul\s*tron|ultra|jarvis|jar\s*vis)\b""",
             RegexOption.IGNORE_CASE
         )
 
@@ -95,6 +93,11 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
             ContextCompat.startForegroundService(context, i)
         }
 
+        fun wakeLive(context: Context) {
+            val i = Intent(context, AgentForegroundService::class.java).apply { action = ACTION_WAKE_LIVE }
+            ContextCompat.startForegroundService(context, i)
+        }
+
         fun announceIncomingMessage(context: Context, app: String, sender: String, text: String) {
             if (!AgentState.readMessages.value) return
             val i = Intent(context, AgentForegroundService::class.java).apply {
@@ -103,9 +106,7 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
                 putExtra(EXTRA_MSG_SENDER, sender)
                 putExtra(EXTRA_MSG_TEXT, text)
             }
-            try {
-                ContextCompat.startForegroundService(context, i)
-            } catch (_: Exception) {}
+            try { ContextCompat.startForegroundService(context, i) } catch (_: Exception) {}
         }
 
         fun refreshOrb(context: Context) {
@@ -129,32 +130,51 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
     private var job: Job? = null
     private lateinit var loop: AgentLoop
     private lateinit var orb: FloatingOrb
-    private lateinit var audioManager: AudioManager
+    private lateinit var vosk: VoskWakeEngine
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var isSpeaking = false
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var isListening = false
     private var liveChatUntil = 0L
-    private var consecutiveErrors = 0
-    private var lastErrorCode = -1
 
-    private var mutedSystem = false
-    private var mutedNotif = false
-    private val unmuteRunnable = Runnable { restoreBeepStreams() }
-    private val restartRunnable = Runnable { maybeStartListening() }
+    private val resumeMicRunnable = Runnable {
+        if (AgentState.liveMicEnabled.value && !isSpeaking && !AgentState.busy.value) {
+            vosk.setPaused(false)
+            updateIdleOrb()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
-        audioManager = getSystemService(AudioManager::class.java)
         loop = AgentLoop(applicationContext)
         tts = TextToSpeech(this, this)
         ensureChannel()
+        AgentState.modelReady.value = VoskModelManager.isReady(applicationContext)
+
         orb = FloatingOrb(
             context = applicationContext,
-            onTap = { onOrbTapped() },
+            onTap = { triggerWakeAndListen() },
             onLongPress = { cancelCurrentTask() }
+        )
+
+        vosk = VoskWakeEngine(
+            context = applicationContext,
+            onWakeDetected = {
+                mainHandler.post {
+                    if (!isSpeaking && !AgentState.busy.value) {
+                        setOrb(OrbState.LISTENING)
+                        AgentState.status.value = "LISTENING"
+                    }
+                }
+            },
+            onFinalText = { spoken ->
+                mainHandler.post { onSpeechHeard(spoken) }
+            },
+            onError = { err ->
+                mainHandler.post {
+                    AgentState.logs.add("MIC WARN: $err")
+                }
+            }
         )
     }
 
@@ -167,57 +187,27 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
                 override fun onStart(utteranceId: String?) {
                     mainHandler.post {
                         isSpeaking = true
+                        vosk.setPaused(true)
                         setOrb(OrbState.SPEAKING)
-                        stopListeningNow()
                     }
                 }
                 override fun onDone(utteranceId: String?) {
                     mainHandler.post {
                         isSpeaking = false
-                        updateIdleOrb()
-                        scheduleRestart(450)
+                        mainHandler.removeCallbacks(resumeMicRunnable)
+                        mainHandler.postDelayed(resumeMicRunnable, 380)
                     }
                 }
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
                     mainHandler.post {
                         isSpeaking = false
-                        updateIdleOrb()
-                        scheduleRestart(700)
+                        mainHandler.postDelayed(resumeMicRunnable, 450)
                     }
                 }
             })
             ttsReady = true
         }
-    }
-
-    /** Temporarily mutes ONLY system/notification chimes during SpeechRecognizer start. Never touches MUSIC! */
-    private fun suppressMicBeepBriefly() {
-        mainHandler.removeCallbacks(unmuteRunnable)
-        try {
-            if (!audioManager.isStreamMute(AudioManager.STREAM_SYSTEM)) {
-                audioManager.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
-                mutedSystem = true
-            }
-            if (!audioManager.isStreamMute(AudioManager.STREAM_NOTIFICATION)) {
-                audioManager.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
-                mutedNotif = true
-            }
-        } catch (_: Exception) {}
-        mainHandler.postDelayed(unmuteRunnable, 600)
-    }
-
-    private fun restoreBeepStreams() {
-        try {
-            if (mutedSystem) {
-                audioManager.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
-                mutedSystem = false
-            }
-            if (mutedNotif) {
-                audioManager.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
-                mutedNotif = false
-            }
-        } catch (_: Exception) {}
     }
 
     private fun setOrb(state: OrbState) {
@@ -230,24 +220,12 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
         AgentState.inLiveConversation.value = inLive
         setOrb(if (inLive) OrbState.LISTENING else OrbState.STANDBY)
         AgentState.status.value = when {
+            AgentState.downloadingModel.value -> "DOWNLOAD"
             AgentState.busy.value -> "ACTING"
             inLive -> "LIVE CHAT"
-            AgentState.liveMicEnabled.value -> "LISTENING"
+            AgentState.liveMicEnabled.value -> "SILENT ON"
             else -> "STANDBY"
         }
-    }
-
-    private fun onOrbTapped() {
-        if (!hasMicPermission()) {
-            Toast.makeText(applicationContext, "Open ULTRON & enable LIVE mic permission", Toast.LENGTH_SHORT).show()
-            return
-        }
-        AgentState.liveMicEnabled.value = true
-        liveChatUntil = System.currentTimeMillis() + 35_000L
-        goForeground("LIVE — Speak now!")
-        orb.show()
-        updateIdleOrb()
-        speakLine("Haan boss, bolo!")
     }
 
     private fun hasMicPermission(): Boolean =
@@ -268,12 +246,69 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
         AgentState.serviceActive.value = true
     }
 
+    private fun enableSilentVosk(greet: Boolean) {
+        if (!hasMicPermission()) {
+            AgentState.liveMicEnabled.value = false
+            AgentState.logs.add("ERROR: Mic permission missing. Tap LIVE to allow.")
+            return
+        }
+        if (AgentState.downloadingModel.value) return
+
+        goForeground("Silent Voice — Say 'Ultron'!")
+        orb.show()
+
+        scope.launch {
+            if (!VoskModelManager.isReady(applicationContext)) {
+                AgentState.downloadingModel.value = true
+                updateIdleOrb()
+                val res = VoskModelManager.downloadAndExtract(applicationContext) { msg ->
+                    mainHandler.post {
+                        AgentState.logs.add(msg)
+                        updateNotification(msg)
+                    }
+                }
+                AgentState.downloadingModel.value = false
+                if (res.isFailure) {
+                    AgentState.liveMicEnabled.value = false
+                    AgentState.logs.add("ERROR: Model download failed (${res.exceptionOrNull()?.message}). Check internet & retry.")
+                    updateIdleOrb()
+                    return@launch
+                }
+                AgentState.modelReady.value = true
+            }
+
+            val started = vosk.start()
+            if (started) {
+                AgentState.liveMicEnabled.value = true
+                vosk.setPaused(false)
+                liveChatUntil = System.currentTimeMillis() + 35_000L
+                updateIdleOrb()
+                updateNotification("SILENT LIVE — Say 'Ultron' anytime (0% beep!)")
+                if (greet) speakLine("Silent live mode online. Bolo boss!")
+            } else {
+                AgentState.liveMicEnabled.value = false
+                AgentState.logs.add("ERROR: Could not start offline mic engine.")
+                updateIdleOrb()
+            }
+        }
+    }
+
+    private fun triggerWakeAndListen() {
+        liveChatUntil = System.currentTimeMillis() + 35_000L
+        if (!AgentState.liveMicEnabled.value) {
+            enableSilentVosk(greet = true)
+        } else {
+            orb.show()
+            updateIdleOrb()
+            speakLine("Haan boss, bolo!")
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_EXIT -> {
                 AgentState.liveMicEnabled.value = false
-                stopListeningNow()
-                restoreBeepStreams()
+                vosk.stop()
                 cancelCurrentTask()
                 orb.hide()
                 AgentState.serviceActive.value = false
@@ -293,7 +328,10 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
                 goForeground("Active — Say 'Ultron' or tap Orb")
                 orb.show()
                 updateIdleOrb()
-                maybeStartListening()
+            }
+
+            ACTION_WAKE_LIVE -> {
+                triggerWakeAndListen()
             }
 
             ACTION_INCOMING_MSG -> {
@@ -304,10 +342,7 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
                     goForeground("Message from $sender")
                     orb.show()
                     AgentState.logs.add("MSG [$app] $sender: $text")
-                    // Open 35-second live reply window automatically!
-                    if (hasMicPermission() && AgentState.liveMicEnabled.value) {
-                        liveChatUntil = System.currentTimeMillis() + 35_000L
-                    }
+                    liveChatUntil = System.currentTimeMillis() + 35_000L
                     updateIdleOrb()
                     speakLine("Boss, $sender ka $app message aaya hai: ${text.take(90)}. Kya reply karoon?")
                 }
@@ -315,30 +350,14 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
 
             ACTION_TOGGLE_LIVE -> {
                 val enable = intent.getBooleanExtra(EXTRA_LIVE, !AgentState.liveMicEnabled.value)
-                AgentState.liveMicEnabled.value = enable
                 if (enable) {
-                    if (!hasMicPermission()) {
-                        AgentState.liveMicEnabled.value = false
-                        AgentState.logs.add("ERROR: Mic permission missing.")
-                    } else if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                        AgentState.liveMicEnabled.value = false
-                        AgentState.logs.add("ERROR: No Speech Service! Tap SET KEY -> FIX MIC & pick Google.")
-                    } else {
-                        consecutiveErrors = 0
-                        lastErrorCode = -1
-                        liveChatUntil = System.currentTimeMillis() + 35_000L
-                        goForeground("LIVE — Say 'Ultron' anytime!")
-                        orb.show()
-                        updateIdleOrb()
-                        AgentState.logs.add("LIVE MIC: ON (Smart beep guard active!)")
-                        speakLine("Live mode online. Bolo boss!")
-                    }
+                    enableSilentVosk(greet = true)
                 } else {
+                    AgentState.liveMicEnabled.value = false
                     liveChatUntil = 0L
-                    stopListeningNow()
-                    restoreBeepStreams()
+                    vosk.stop()
                     updateIdleOrb()
-                    AgentState.logs.add("LIVE MIC: OFF")
+                    AgentState.logs.add("SILENT MIC: OFF")
                     updateNotification("STANDBY — Tap LIVE to listen")
                 }
             }
@@ -355,6 +374,38 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
         return START_STICKY
     }
 
+    private fun onSpeechHeard(raw: String) {
+        if (isSpeaking || AgentState.busy.value) return
+        val clean = raw.trim()
+        if (clean.length < 2) return
+
+        val inLive = System.currentTimeMillis() < liveChatUntil
+        val match = wakeRegex.find(clean)
+
+        if (match != null) {
+            val afterWake = clean.substring(match.range.last + 1)
+                .trim(',', '.', ' ', '!', '?')
+            liveChatUntil = System.currentTimeMillis() + 35_000L
+            if (afterWake.isBlank()) {
+                AgentState.logs.add("YOU: $clean")
+                speakLine("Haan boss, bolo!")
+            } else {
+                AgentState.logs.add("YOU (LIVE): $afterWake")
+                handleUserGoal(afterWake)
+            }
+        } else if (inLive) {
+            val lower = clean.lowercase()
+            if (lower == "stop" || lower == "ruko" || lower == "chup" || lower == "sleep") {
+                liveChatUntil = 0L
+                AgentState.logs.add("YOU: $clean (Sleep -> Standby)")
+                speakLine("Theek hai, standby pe hoon. Ultron bolke bulana.")
+            } else {
+                AgentState.logs.add("YOU (LIVE): $clean")
+                handleUserGoal(clean)
+            }
+        }
+    }
+
     private fun cancelCurrentTask() {
         loop.stop()
         job?.cancel()
@@ -363,25 +414,23 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
         AgentState.busy.value = false
         tts?.stop()
         isSpeaking = false
+        if (AgentState.liveMicEnabled.value) vosk.setPaused(false)
         updateIdleOrb()
-        scheduleRestart(600)
     }
 
     private fun speakLine(text: String) {
         if (!AgentState.voiceEnabled.value || !ttsReady || text.isBlank()) {
-            scheduleRestart(400)
+            if (AgentState.liveMicEnabled.value) vosk.setPaused(false)
             return
         }
-        stopListeningNow()
-        restoreBeepStreams()
+        vosk.setPaused(true)
         isSpeaking = true
         setOrb(OrbState.SPEAKING)
         tts?.speak(text.take(360), TextToSpeech.QUEUE_FLUSH, null, "ultron_live_${System.currentTimeMillis()}")
     }
 
     private fun handleUserGoal(goal: String) {
-        stopListeningNow()
-        restoreBeepStreams()
+        vosk.setPaused(true)
         job?.cancel()
         AgentState.busy.value = true
         AgentState.status.value = "THINKING"
@@ -424,180 +473,12 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
                 }
                 updateIdleOrb()
                 updateNotification(
-                    if (AgentState.liveMicEnabled.value) "LIVE — Say next command or 'Ultron'"
+                    if (AgentState.liveMicEnabled.value) "SILENT LIVE — Say 'Ultron' anytime"
                     else "STANDBY — Ready"
                 )
-                if (!isSpeaking) scheduleRestart(600)
-            }
-        }
-    }
-
-    private fun destroyRecognizer() {
-        try {
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-        } catch (_: Exception) {}
-        speechRecognizer = null
-        isListening = false
-    }
-
-    private fun scheduleRestart(delayMs: Long) {
-        mainHandler.removeCallbacks(restartRunnable)
-        if (AgentState.liveMicEnabled.value && !isSpeaking && !AgentState.busy.value) {
-            mainHandler.postDelayed(restartRunnable, delayMs)
-        }
-    }
-
-    private fun maybeStartListening() {
-        if (!AgentState.liveMicEnabled.value || isSpeaking || AgentState.busy.value || isListening) return
-        if (!hasMicPermission()) return
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            AgentState.liveMicEnabled.value = false
-            AgentState.logs.add("ERROR: SpeechRecognizer missing. SET KEY -> FIX MIC dabao!")
-            return
-        }
-
-        mainHandler.post {
-            try {
-                if (speechRecognizer == null) {
-                    speechRecognizer = SpeechRecognizer.createSpeechRecognizer(applicationContext).apply {
-                        setRecognitionListener(liveListener)
-                    }
+                if (!isSpeaking && AgentState.liveMicEnabled.value) {
+                    mainHandler.postDelayed(resumeMicRunnable, 400)
                 }
-                suppressMicBeepBriefly()
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
-                }
-                isListening = true
-                updateIdleOrb()
-                speechRecognizer?.startListening(intent)
-            } catch (e: Exception) {
-                destroyRecognizer()
-                AgentState.logs.add("MIC WARN: ${e.message}")
-                scheduleRestart(1800)
-            }
-        }
-    }
-
-    private fun stopListeningNow() {
-        mainHandler.removeCallbacks(restartRunnable)
-        if (isListening) {
-            isListening = false
-            try { speechRecognizer?.cancel() } catch (_: Exception) {}
-        }
-    }
-
-    private fun errorName(code: Int): String = when (code) {
-        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "NETWORK_TIMEOUT"
-        SpeechRecognizer.ERROR_NETWORK -> "NETWORK_ERROR"
-        SpeechRecognizer.ERROR_AUDIO -> "AUDIO_ERROR"
-        SpeechRecognizer.ERROR_SERVER -> "SERVER_ERROR"
-        SpeechRecognizer.ERROR_CLIENT -> "CLIENT_ERROR"
-        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "NO_SPEECH"
-        SpeechRecognizer.ERROR_NO_MATCH -> "NO_MATCH"
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "BUSY"
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "NO_MIC_PERM"
-        else -> "CODE_$code"
-    }
-
-    private val liveListener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {
-            consecutiveErrors = 0
-        }
-        override fun onBeginningOfSpeech() = Unit
-        override fun onRmsChanged(rmsdB: Float) = Unit
-        override fun onBufferReceived(buffer: ByteArray?) = Unit
-        override fun onEndOfSpeech() {
-            isListening = false
-        }
-        override fun onPartialResults(partialResults: Bundle?) = Unit
-        override fun onEvent(eventType: Int, params: Bundle?) = Unit
-
-        override fun onError(error: Int) {
-            isListening = false
-            consecutiveErrors++
-
-            // Log non-trivial error once so Redmi/Vivo issues are instantly visible!
-            if (error != SpeechRecognizer.ERROR_NO_MATCH &&
-                error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
-                error != lastErrorCode
-            ) {
-                lastErrorCode = error
-                AgentState.logs.add("MIC INFO: ${errorName(error)} (auto-recovering...)")
-            }
-
-            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                AgentState.liveMicEnabled.value = false
-                restoreBeepStreams()
-                AgentState.logs.add("ERROR: Allow Microphone permission in App Settings!")
-                return
-            }
-
-            // Rebuild recognizer cleanly if it gets stuck!
-            if (error == SpeechRecognizer.ERROR_CLIENT ||
-                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
-                error == SpeechRecognizer.ERROR_AUDIO ||
-                consecutiveErrors >= 3
-            ) {
-                destroyRecognizer()
-                consecutiveErrors = 0
-            }
-
-            val inLive = System.currentTimeMillis() < liveChatUntil
-            val backoff = when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH,
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> if (inLive) 550L else 1200L
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1500L
-                else -> 1800L
-            }
-            updateIdleOrb()
-            scheduleRestart(backoff)
-        }
-
-        override fun onResults(results: Bundle?) {
-            isListening = false
-            consecutiveErrors = 0
-            lastErrorCode = -1
-            val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-            val best = candidates.firstOrNull()?.trim().orEmpty()
-            if (best.isBlank()) {
-                scheduleRestart(600)
-                return
-            }
-
-            val inLive = System.currentTimeMillis() < liveChatUntil
-            val matchedLine = candidates.firstOrNull { wakeRegex.containsMatchIn(it) }
-
-            if (matchedLine != null) {
-                val match = wakeRegex.find(matchedLine)!!
-                val afterWake = matchedLine.substring(match.range.last + 1)
-                    .trim(',', '.', ' ', '!', '?')
-                liveChatUntil = System.currentTimeMillis() + 35_000L
-                if (afterWake.isBlank()) {
-                    AgentState.logs.add("YOU: $matchedLine")
-                    speakLine("Haan boss, bolo!")
-                } else {
-                    AgentState.logs.add("YOU (LIVE): $afterWake")
-                    handleUserGoal(afterWake)
-                }
-            } else if (inLive) {
-                val lower = best.lowercase()
-                if (lower == "stop" || lower == "ruko" || lower == "chup" || lower == "sleep") {
-                    liveChatUntil = 0L
-                    AgentState.logs.add("YOU: $best (Sleep -> Standby)")
-                    speakLine("Theek hai, standby pe hoon. Ultron bolke bulana.")
-                } else {
-                    AgentState.logs.add("YOU (LIVE): $best")
-                    handleUserGoal(best)
-                }
-            } else {
-                scheduleRestart(900)
             }
         }
     }
@@ -655,9 +536,7 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         AgentState.liveMicEnabled.value = false
-        stopListeningNow()
-        restoreBeepStreams()
-        destroyRecognizer()
+        vosk.destroy()
         orb.hide()
         loop.stop()
         scope.cancel()

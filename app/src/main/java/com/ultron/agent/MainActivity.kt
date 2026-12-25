@@ -46,6 +46,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AgentState.rootGranted.value = RootController.isGranted()
+        AgentState.modelReady.value = VoskModelManager.isReady(this)
+
+        if (intent?.action == Intent.ACTION_ASSIST) {
+            AgentForegroundService.wakeLive(this)
+        }
 
         val memInfo = ActivityManager.MemoryInfo()
         getSystemService(ActivityManager::class.java)?.getMemoryInfo(memInfo)
@@ -53,31 +58,35 @@ class MainActivity : ComponentActivity() {
         val deviceInfo = "${Build.MANUFACTURER.uppercase()} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} | ${ramGb}GB"
 
         if (AgentState.logs.isEmpty()) {
-            AgentState.logs.add("ULTRON OS v0.6 — JARVIS LIVE + SELF-LEARNING")
+            AgentState.logs.add("ULTRON OS v0.7 — SILENT OFFLINE WAKE + DIGITAL ASSISTANT")
             AgentState.logs.add("Device: $deviceInfo")
-            AgentState.logs.add("Learned facts: ${UltronMemory.load(this).size}")
-            AgentState.logs.add("Enable MSG for WhatsApp read & hands-free reply!")
+            AgentState.logs.add("1) Tap ASSIST -> pick ULTRON as Default Digital Assistant!")
+            AgentState.logs.add("2) Tap LIVE -> downloads 36MB offline engine (0% beep!).")
         }
 
         setContent {
-            UltronLevel6Screen(
+            UltronLevel7Screen(
                 deviceInfo = deviceInfo,
                 ctrlEnabled = ctrlEnabled.value,
                 overlayEnabled = overlayEnabled.value,
                 msgEnabled = msgEnabled.value,
+                openAssistSettings = {
+                    try {
+                        startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                    } catch (_: Exception) {
+                        try {
+                            startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+                        } catch (_: Exception) {
+                            startActivity(Intent(Settings.ACTION_SETTINGS))
+                        }
+                    }
+                },
                 openA11ySettings = {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 },
                 openNotifListenerSettings = {
                     try {
                         startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                    } catch (_: Exception) {
-                        startActivity(Intent(Settings.ACTION_SETTINGS))
-                    }
-                },
-                openVoiceInputSettings = {
-                    try {
-                        startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
                     } catch (_: Exception) {
                         startActivity(Intent(Settings.ACTION_SETTINGS))
                     }
@@ -102,6 +111,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == Intent.ACTION_ASSIST) {
+            AgentForegroundService.wakeLive(this)
+        }
+    }
+
     private fun isNotifListenerOn(): Boolean {
         val flat = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
         return flat.contains(packageName)
@@ -113,6 +129,7 @@ class MainActivity : ComponentActivity() {
         overlayEnabled.value = Settings.canDrawOverlays(this)
         msgEnabled.value = isNotifListenerOn()
         AgentState.rootGranted.value = RootController.isGranted()
+        AgentState.modelReady.value = VoskModelManager.isReady(this)
         if (overlayEnabled.value && AgentState.serviceActive.value) {
             AgentForegroundService.refreshOrb(this)
         }
@@ -121,14 +138,14 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun UltronLevel6Screen(
+fun UltronLevel7Screen(
     deviceInfo: String,
     ctrlEnabled: Boolean,
     overlayEnabled: Boolean,
     msgEnabled: Boolean,
+    openAssistSettings: () -> Unit,
     openA11ySettings: () -> Unit,
     openNotifListenerSettings: () -> Unit,
-    openVoiceInputSettings: () -> Unit,
     openOverlaySettings: () -> Unit,
     openBatterySettings: () -> Unit
 ) {
@@ -144,6 +161,7 @@ fun UltronLevel6Screen(
     val logs = AgentState.logs
     val busy = AgentState.busy.value
     val liveMic = AgentState.liveMicEnabled.value
+    val downloading = AgentState.downloadingModel.value
     val orbState = AgentState.orbState.value
     val voiceEnabled = AgentState.voiceEnabled.value
     val rootGranted = AgentState.rootGranted.value
@@ -157,7 +175,7 @@ fun UltronLevel6Screen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) AgentForegroundService.setLiveMic(context, true)
-        else logs.add("ERROR: Microphone permission needed for LIVE mode.")
+        else logs.add("ERROR: Microphone permission needed for silent voice engine.")
     }
 
     LaunchedEffect(Unit) {
@@ -177,6 +195,7 @@ fun UltronLevel6Screen(
     }
 
     fun toggleLive() {
+        if (downloading) return
         if (liveMic) {
             AgentForegroundService.setLiveMic(context, false)
         } else {
@@ -250,11 +269,19 @@ fun UltronLevel6Screen(
                 onClick = { toggleLive() },
                 label = {
                     Text(
-                        if (liveMic) "LIVE: ON" else "LIVE: OFF",
+                        when {
+                            downloading -> "GETTING..."
+                            liveMic -> "LIVE: ON"
+                            else -> "LIVE: OFF"
+                        },
                         color = if (liveMic) Color(0xFF00E5FF) else Color(0xFFFFCC00),
                         fontSize = 10.sp
                     )
                 }
+            )
+            AssistChip(
+                onClick = openAssistSettings,
+                label = { Text("ASSIST", color = Color(0xFFF472B6), fontSize = 10.sp) }
             )
             AssistChip(
                 onClick = openNotifListenerSettings,
@@ -337,7 +364,7 @@ fun UltronLevel6Screen(
 
         Box(
             modifier = Modifier
-                .size(126.dp)
+                .size(124.dp)
                 .clickable { toggleLive() },
             contentAlignment = Alignment.Center
         ) {
@@ -359,7 +386,7 @@ fun UltronLevel6Screen(
                     style = Stroke(width = 2.5f)
                 )
             }
-            Text(AgentState.status.value, color = Color.White, fontSize = 8.5.sp, letterSpacing = 1.4.sp)
+            Text(AgentState.status.value, color = Color.White, fontSize = 8.sp, letterSpacing = 1.2.sp)
         }
 
         LazyColumn(
@@ -379,7 +406,7 @@ fun UltronLevel6Screen(
                     line.startsWith("MSG ") -> Color(0xFF60A5FA)
                     line.startsWith("ERROR:") || line.startsWith("MIC ") -> Color(0xFFFF5252)
                     line.startsWith("ASK USER:") || line.startsWith("ROOT:") -> Color(0xFFFF9500)
-                    line.startsWith("  ↳") -> Color(0xFF4ADE80)
+                    line.startsWith("  ↳") || line.startsWith("Voice engine READY") -> Color(0xFF4ADE80)
                     else -> Color(0xFFA0AAB8)
                 }
                 Text(
@@ -403,7 +430,7 @@ fun UltronLevel6Screen(
                 onValueChange = { input = it },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                placeholder = { Text("Talk, teach, or ask about screen...", fontSize = 12.sp) },
+                placeholder = { Text("Say 'Ultron' or type...", fontSize = 12.sp) },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White,
@@ -449,7 +476,6 @@ fun UltronLevel6Screen(
     if (showSettings) {
         SettingsDialog(
             current = config,
-            openVoiceInputSettings = openVoiceInputSettings,
             onDismiss = { showSettings = false },
             onSave = { updated ->
                 config = updated
@@ -461,9 +487,7 @@ fun UltronLevel6Screen(
     }
 
     if (showMemory) {
-        MemoryDialog(
-            onDismiss = { showMemory = false }
-        )
+        MemoryDialog(onDismiss = { showMemory = false })
     }
 }
 
@@ -527,7 +551,6 @@ fun MemoryDialog(onDismiss: () -> Unit) {
 @Composable
 fun SettingsDialog(
     current: BrainConfig,
-    openVoiceInputSettings: () -> Unit,
     onDismiss: () -> Unit,
     onSave: (BrainConfig) -> Unit
 ) {
@@ -578,9 +601,6 @@ fun SettingsDialog(
                         label = { Text("Endpoint URL") },
                         singleLine = true
                     )
-                }
-                TextButton(onClick = openVoiceInputSettings) {
-                    Text("FIX MIC (Select Google Speech Service)")
                 }
             }
         },
