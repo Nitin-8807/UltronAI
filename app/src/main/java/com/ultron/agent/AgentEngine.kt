@@ -42,7 +42,7 @@ fun parseAgentAction(raw: String): AgentAction {
     val obj = JSONObject(slice)
     return AgentAction(
         thought = obj.nullableString("thought") ?: "...",
-        action = obj.nullableString("action")?.lowercase() ?: "done",
+        action = obj.nullableString("action")?.lowercase() ?: "reply",
         appName = obj.nullableString("appName"),
         nodeId = obj.nullableInt("nodeId"),
         x = obj.nullableInt("x"),
@@ -109,10 +109,7 @@ class ActionExecutor(private val context: Context) {
                 val name = act.appName ?: act.text ?: return "ERROR: missing appName"
                 val (ok, msg) = AppLauncher.launchByNameOrPkg(context, name)
                 if (!ok && useRoot) {
-                    RootController.launchPackage(name).fold(
-                        { "OK (root): launched $name" },
-                        { msg }
-                    )
+                    RootController.launchPackage(name).fold({ "OK (root): launched $name" }, { msg })
                 } else msg
             }
             "click_node" -> {
@@ -123,12 +120,9 @@ class ActionExecutor(private val context: Context) {
             "tap" -> {
                 val x = act.x ?: return "ERROR: missing x"
                 val y = act.y ?: return "ERROR: missing y"
-                if (useRoot) {
-                    RootController.tap(x, y).fold({ "OK (root): tap $x,$y" }, { "ERROR: ${it.message}" })
-                } else {
-                    if (a11y?.tap(x.toFloat(), y.toFloat()) == true) "OK: tapped ($x,$y)"
-                    else "FAILED: accessibility off"
-                }
+                if (useRoot) RootController.tap(x, y).fold({ "OK (root): tap $x,$y" }, { "ERROR: ${it.message}" })
+                else if (a11y?.tap(x.toFloat(), y.toFloat()) == true) "OK: tapped ($x,$y)"
+                else "FAILED: accessibility off"
             }
             "type" -> {
                 val txt = act.text ?: return "ERROR: missing text"
@@ -147,45 +141,33 @@ class ActionExecutor(private val context: Context) {
                 } else "FAILED: no editable field found"
             }
             "scroll_down" -> {
-                if (useRoot) {
-                    RootController.swipe(w / 2, (h * 0.78).toInt(), w / 2, (h * 0.28).toInt(), 360)
-                        .fold({ "OK (root): scrolled down" }, { "ERROR: ${it.message}" })
-                } else {
-                    if (a11y?.swipe(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.28f, 380) == true) "OK: scrolled down"
-                    else "FAILED: accessibility off"
-                }
+                if (useRoot) RootController.swipe(w / 2, (h * 0.78).toInt(), w / 2, (h * 0.28).toInt(), 360)
+                    .fold({ "OK (root): scrolled down" }, { "ERROR: ${it.message}" })
+                else if (a11y?.swipe(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.28f, 380) == true) "OK: scrolled down"
+                else "FAILED: accessibility off"
             }
             "scroll_up" -> {
-                if (useRoot) {
-                    RootController.swipe(w / 2, (h * 0.30).toInt(), w / 2, (h * 0.78).toInt(), 360)
-                        .fold({ "OK (root): scrolled up" }, { "ERROR: ${it.message}" })
-                } else {
-                    if (a11y?.swipe(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.78f, 380) == true) "OK: scrolled up"
-                    else "FAILED: accessibility off"
-                }
+                if (useRoot) RootController.swipe(w / 2, (h * 0.30).toInt(), w / 2, (h * 0.78).toInt(), 360)
+                    .fold({ "OK (root): scrolled up" }, { "ERROR: ${it.message}" })
+                else if (a11y?.swipe(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.78f, 380) == true) "OK: scrolled up"
+                else "FAILED: accessibility off"
             }
             "swipe" -> {
                 val x1 = act.x ?: (w / 2)
                 val y1 = act.y ?: (h * 3 / 4)
                 val x2 = act.endX ?: (w / 2)
                 val y2 = act.endY ?: (h / 4)
-                if (useRoot) {
-                    RootController.swipe(x1, y1, x2, y2, 350)
-                        .fold({ "OK (root): swiped" }, { "ERROR: ${it.message}" })
-                } else {
-                    if (a11y?.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), 350) == true) "OK: swiped"
-                    else "FAILED: accessibility off"
-                }
+                if (useRoot) RootController.swipe(x1, y1, x2, y2, 350)
+                    .fold({ "OK (root): swiped" }, { "ERROR: ${it.message}" })
+                else if (a11y?.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), 350) == true) "OK: swiped"
+                else "FAILED: accessibility off"
             }
-            "back" -> if (useRoot) {
-                RootController.keyEvent(4).fold({ "OK (root): back" }, { "ERROR: ${it.message}" })
-            } else { if (a11y?.goBack() == true) "OK: back" else "FAILED: accessibility off" }
-            "home" -> if (useRoot) {
-                RootController.keyEvent(3).fold({ "OK (root): home" }, { "ERROR: ${it.message}" })
-            } else { if (a11y?.goHome() == true) "OK: home" else "FAILED: accessibility off" }
-            "recents" -> if (useRoot) {
-                RootController.keyEvent(187).fold({ "OK (root): recents" }, { "ERROR: ${it.message}" })
-            } else { if (a11y?.openRecents() == true) "OK: recents" else "FAILED: accessibility off" }
+            "back" -> if (useRoot) RootController.keyEvent(4).fold({ "OK (root): back" }, { "ERROR: ${it.message}" })
+                else if (a11y?.goBack() == true) "OK: back" else "FAILED: accessibility off"
+            "home" -> if (useRoot) RootController.keyEvent(3).fold({ "OK (root): home" }, { "ERROR: ${it.message}" })
+                else if (a11y?.goHome() == true) "OK: home" else "FAILED: accessibility off"
+            "recents" -> if (useRoot) RootController.keyEvent(187).fold({ "OK (root): recents" }, { "ERROR: ${it.message}" })
+                else if (a11y?.openRecents() == true) "OK: recents" else "FAILED: accessibility off"
             "notifications" -> if (a11y?.openNotifications() == true) "OK: notifications" else "FAILED: accessibility off"
 
             "wifi_on" -> if (useRoot) RootController.setWifi(true).fold({ "OK (root): WiFi ON" }, { "ERROR: ${it.message}" }) else "FAILED: Root required"
@@ -198,9 +180,7 @@ class ActionExecutor(private val context: Context) {
             "root_shell" -> {
                 if (!useRoot) return "FAILED: Root not enabled on this phone"
                 val cmd = act.command ?: return "ERROR: missing command"
-                if (SafetyGuard.isDangerous(cmd)) {
-                    return "BLOCKED: dangerous command rejected ($cmd)"
-                }
+                if (SafetyGuard.isDangerous(cmd)) return "BLOCKED: dangerous command rejected"
                 val allowed = onConfirmRoot(cmd)
                 if (!allowed) return "CANCELLED: user denied root command"
                 RootController.exec(cmd).fold(
@@ -208,7 +188,6 @@ class ActionExecutor(private val context: Context) {
                     { "ERROR (root): ${it.message}" }
                 )
             }
-
             "wait" -> {
                 delay(1500)
                 "OK: waited 1.5s"
@@ -234,10 +213,11 @@ class AgentLoop(
     suspend fun run(
         config: BrainConfig,
         goal: String,
+        recentChat: List<ChatTurn>,
         onLog: (String) -> Unit,
         onConfirmRoot: suspend (String) -> Boolean,
         onFinishSpeak: (String) -> Unit
-    ) {
+    ): String {
         cancelled = false
         val history = mutableListOf<String>()
         val rootAvail = RootController.isGranted()
@@ -245,52 +225,63 @@ class AgentLoop(
         for (step in 1..maxSteps) {
             if (cancelled) {
                 onLog("STOPPED by user.")
-                return
+                return "Stopped."
             }
 
-            val screen = PhoneAccessibilityService.instance?.dumpScreen()
-                ?: "ACCESSIBILITY_OFF"
-
+            val screen = PhoneAccessibilityService.instance?.dumpScreen() ?: "ACCESSIBILITY_OFF"
             val raw = try {
-                BrainClient.decideAction(config, goal, screen, history, rootAvail)
+                BrainClient.decideAction(config, goal, screen, history, recentChat, rootAvail)
             } catch (e: Exception) {
                 onLog("ERROR: ${e.message}")
-                onFinishSpeak("Network ya API error aa gaya.")
-                return
+                val errLine = "Network ya API error aa gaya boss."
+                onFinishSpeak(errLine)
+                return errLine
             }
 
             val act = try {
                 parseAgentAction(raw)
             } catch (_: Exception) {
-                onLog("[$step] Bad JSON: ${raw.take(120)}")
+                val fallback = raw.trim().take(200)
+                if (step == 1 && !fallback.startsWith("{")) {
+                    onLog("ULTRON: $fallback")
+                    onFinishSpeak(fallback)
+                    return fallback
+                }
                 history.add("Step $step: ERROR invalid JSON, return strict JSON only.")
                 continue
             }
 
-            onLog("[$step] ${act.thought} -> ${act.action}")
-
             when (act.action) {
+                "reply" -> {
+                    val msg = act.message ?: "Haan boss, sun raha hoon!"
+                    onLog("ULTRON: $msg")
+                    onFinishSpeak(msg)
+                    return msg
+                }
                 "done" -> {
-                    val msg = act.message ?: "Task complete!"
+                    val msg = act.message ?: "Ho gaya boss!"
                     onLog("DONE: $msg")
                     onFinishSpeak(msg)
-                    return
+                    return msg
                 }
                 "ask_user" -> {
-                    val msg = act.message ?: "Confirmation needed."
+                    val msg = act.message ?: "Iske liye tumhari permission chahiye."
                     onLog("ASK USER: $msg")
                     onFinishSpeak(msg)
-                    return
+                    return msg
                 }
                 else -> {
+                    onLog("[$step] ${act.thought} -> ${act.action}")
                     val res = executor.execute(act, rootAvail, onConfirmRoot)
                     onLog("  ↳ $res")
-                    history.add("Step $step: ${act.action}(app=${act.appName}, node=${act.nodeId}, cmd=${act.command}) => $res")
-                    delay(if (act.action == "launch_app") 1600 else 1000)
+                    history.add("Step $step: ${act.action}(app=${act.appName}, node=${act.nodeId}) => $res")
+                    delay(if (act.action == "launch_app") 1600 else 950)
                 }
             }
         }
-        onLog("Stopped after $maxSteps steps.")
-        onFinishSpeak("Max steps ho gaye, standby pe aa gaya.")
+        val limitMsg = "Max steps ho gaye, bol kya karna hai."
+        onLog(limitMsg)
+        onFinishSpeak(limitMsg)
+        return limitMsg
     }
 }

@@ -1,16 +1,13 @@
 package com.ultron.agent
 
 import android.Manifest
-import android.app.Activity
 import android.app.ActivityManager
-import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.speech.RecognizerIntent
-import android.speech.tts.TextToSpeech
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -19,6 +16,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -37,27 +35,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import java.util.Locale
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
-    companion object {
-        const val EXTRA_AUTO_MIC = "auto_mic"
-    }
-
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
+class MainActivity : ComponentActivity() {
     private val ctrlEnabled = mutableStateOf(false)
-    private val autoMicTrigger = mutableStateOf(0)
+    private val overlayEnabled = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        tts = TextToSpeech(this, this)
         AgentState.rootGranted.value = RootController.isGranted()
-
-        if (intent?.getBooleanExtra(EXTRA_AUTO_MIC, false) == true) {
-            autoMicTrigger.value++
-        }
 
         val memInfo = ActivityManager.MemoryInfo()
         getSystemService(ActivityManager::class.java)?.getMemoryInfo(memInfo)
@@ -65,18 +51,28 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         val deviceInfo = "${Build.MANUFACTURER.uppercase()} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} | ${ramGb}GB"
 
         if (AgentState.logs.isEmpty()) {
-            AgentState.logs.add("ULTRON OS v0.4 — ALWAYS-ON + ROOT READY")
+            AgentState.logs.add("ULTRON OS v0.5 — LIVE MOVIE MODE")
             AgentState.logs.add("Device: $deviceInfo")
-            AgentState.logs.add("Standby stays active after every task (ASK / STOP / EXIT in notification).")
+            AgentState.logs.add("Tap LIVE to talk hands-free! Say 'Ultron' anytime.")
+            AgentState.logs.add("Tap ORB to float a glowing live core over every app.")
         }
 
         setContent {
-            UltronLevel4Screen(
+            UltronLevel5Screen(
                 deviceInfo = deviceInfo,
                 ctrlEnabled = ctrlEnabled.value,
-                autoMicTrigger = autoMicTrigger.value,
+                overlayEnabled = overlayEnabled.value,
                 openA11ySettings = {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                },
+                openOverlaySettings = {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                    try { startActivity(intent) } catch (_: Exception) {
+                        startActivity(Intent(Settings.ACTION_SETTINGS))
+                    }
                 },
                 openBatterySettings = {
                     try {
@@ -84,58 +80,31 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     } catch (_: Exception) {
                         startActivity(Intent(Settings.ACTION_SETTINGS))
                     }
-                },
-                speak = { text -> speakOut(text) },
-                stopSpeak = { tts?.stop() }
+                }
             )
-        }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_AUTO_MIC, false)) {
-            autoMicTrigger.value++
         }
     }
 
     override fun onResume() {
         super.onResume()
         ctrlEnabled.value = PhoneAccessibilityService.instance != null
+        overlayEnabled.value = Settings.canDrawOverlays(this)
         AgentState.rootGranted.value = RootController.isGranted()
-    }
-
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            tts?.language = Locale("en", "IN")
-            tts?.setPitch(0.78f)
-            tts?.setSpeechRate(0.96f)
-            ttsReady = true
+        if (overlayEnabled.value && AgentState.serviceActive.value) {
+            AgentForegroundService.refreshOrb(this)
         }
-    }
-
-    private fun speakOut(text: String) {
-        if (ttsReady && text.isNotBlank()) {
-            tts?.speak(text.take(400), TextToSpeech.QUEUE_FLUSH, null, "ultron_utt")
-        }
-    }
-
-    override fun onDestroy() {
-        tts?.stop()
-        tts?.shutdown()
-        super.onDestroy()
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun UltronLevel4Screen(
+fun UltronLevel5Screen(
     deviceInfo: String,
     ctrlEnabled: Boolean,
-    autoMicTrigger: Int,
+    overlayEnabled: Boolean,
     openA11ySettings: () -> Unit,
-    openBatterySettings: () -> Unit,
-    speak: (String) -> Unit,
-    stopSpeak: () -> Unit
+    openOverlaySettings: () -> Unit,
+    openBatterySettings: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -143,15 +112,13 @@ fun UltronLevel4Screen(
 
     var config by remember { mutableStateOf(BrainStorage.load(context)) }
     var showSettings by remember { mutableStateOf(false) }
-    var voiceEnabled by remember { mutableStateOf(true) }
-    var agentMode by remember { mutableStateOf(true) }
-    var chatBusy by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
 
-    val history = remember { mutableStateListOf<ChatTurn>() }
     val logs = AgentState.logs
-    val busy = AgentState.busy.value || chatBusy
-    val alwaysOn = AgentState.alwaysOn.value
+    val busy = AgentState.busy.value
+    val liveMic = AgentState.liveMicEnabled.value
+    val orbState = AgentState.orbState.value
+    val voiceEnabled = AgentState.voiceEnabled.value
     val rootGranted = AgentState.rootGranted.value
     val pendingConfirm = AgentState.pendingConfirm.value
 
@@ -159,85 +126,22 @@ fun UltronLevel4Screen(
         contract = ActivityResultContracts.RequestPermission()
     ) { }
 
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (AgentState.alwaysOn.value && !AgentState.serviceActive.value) {
-            AgentForegroundService.startStandby(context)
-        }
-    }
-
-    fun submitGoal(rawText: String) {
-        val msg = rawText.trim()
-        if (msg.isBlank() || busy) return
-        input = ""
-        logs.add("YOU: $msg")
-
-        if (agentMode) {
-            AgentForegroundService.startGoal(context, msg, voiceEnabled)
-        } else {
-            chatBusy = true
-            scope.launch {
-                try {
-                    val reply = BrainClient.askChat(config, history.toList(), msg)
-                    history.add(ChatTurn(true, msg))
-                    history.add(ChatTurn(false, reply))
-                    logs.add("ULTRON: $reply")
-                    if (voiceEnabled) speak(reply)
-                } catch (e: Exception) {
-                    logs.add("ERROR: ${e.message ?: "Network error"}")
-                } finally {
-                    chatBusy = false
-                }
-            }
-        }
-    }
-
-    val speechLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val spoken = result.data
-                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-                ?.firstOrNull()
-            if (!spoken.isNullOrBlank()) submitGoal(spoken)
-        }
-    }
-
-    fun launchSpeech() {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Command ULTRON...")
-        }
-        try {
-            speechLauncher.launch(intent)
-        } catch (_: ActivityNotFoundException) {
-            logs.add("ERROR: Google Speech Service not found on this phone.")
-        }
-    }
-
     val micPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) launchSpeech()
-        else logs.add("ERROR: Microphone permission denied.")
+        if (granted) AgentForegroundService.setLiveMic(context, true)
+        else logs.add("ERROR: Microphone permission needed for LIVE mode.")
     }
 
-    // Trigger mic automatically when user taps ASK in notification!
-    LaunchedEffect(autoMicTrigger) {
-        if (autoMicTrigger > 0) {
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.RECORD_AUDIO
+                context, Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
-            if (granted) launchSpeech()
-            else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            if (!granted) notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (!AgentState.serviceActive.value) {
+            AgentForegroundService.startStandby(context)
         }
     }
 
@@ -245,11 +149,40 @@ fun UltronLevel4Screen(
         if (logs.isNotEmpty()) listState.animateScrollToItem(logs.lastIndex)
     }
 
+    fun toggleLive() {
+        if (liveMic) {
+            AgentForegroundService.setLiveMic(context, false)
+        } else {
+            val granted = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) AgentForegroundService.setLiveMic(context, true)
+            else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    val coreColor = when (orbState) {
+        OrbState.STANDBY -> Color(0xFFFF3B30)
+        OrbState.LISTENING -> Color(0xFF00E5FF)
+        OrbState.THINKING -> Color(0xFFFF9500)
+        OrbState.SPEAKING -> Color(0xFF4ADE80)
+    }
+
     val infinite = rememberInfiniteTransition(label = "core")
     val pulse by infinite.animateFloat(
         initialValue = 0.78f,
         targetValue = 1.12f,
-        animationSpec = infiniteRepeatable(tween(if (busy) 420 else 1500), RepeatMode.Reverse),
+        animationSpec = infiniteRepeatable(
+            tween(
+                when (orbState) {
+                    OrbState.STANDBY -> 1500
+                    OrbState.LISTENING -> 550
+                    OrbState.THINKING -> 380
+                    OrbState.SPEAKING -> 620
+                }
+            ),
+            RepeatMode.Reverse
+        ),
         label = "pulse"
     )
 
@@ -263,7 +196,7 @@ fun UltronLevel4Screen(
         Spacer(Modifier.height(10.dp))
         Text(
             text = "U L T R O N  O S",
-            color = if (busy) Color(0xFF00E5FF) else Color(0xFFFF3B30),
+            color = coreColor,
             fontSize = 21.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 6.sp
@@ -287,10 +220,30 @@ fun UltronLevel4Screen(
                 }
             )
             AssistChip(
+                onClick = { toggleLive() },
+                label = {
+                    Text(
+                        if (liveMic) "LIVE: ON" else "LIVE: OFF",
+                        color = if (liveMic) Color(0xFF00E5FF) else Color(0xFFFFCC00),
+                        fontSize = 10.5.sp
+                    )
+                }
+            )
+            AssistChip(
+                onClick = openOverlaySettings,
+                label = {
+                    Text(
+                        if (overlayEnabled) "ORB: ON" else "ORB",
+                        color = if (overlayEnabled) Color(0xFF4ADE80) else Color(0xFF888888),
+                        fontSize = 10.5.sp
+                    )
+                }
+            )
+            AssistChip(
                 onClick = openA11ySettings,
                 label = {
                     Text(
-                        if (ctrlEnabled) "CTRL: ON" else "ENABLE CTRL",
+                        if (ctrlEnabled) "CTRL: ON" else "CTRL",
                         color = if (ctrlEnabled) Color(0xFF4ADE80) else Color(0xFFFFCC00),
                         fontSize = 10.5.sp
                     )
@@ -303,10 +256,10 @@ fun UltronLevel4Screen(
                         AgentState.rootGranted.value = ok
                         Toast.makeText(
                             context,
-                            if (ok) "ROOT GRANTED!" else "No root detected (Normal mode active)",
+                            if (ok) "ROOT GRANTED!" else "No root detected",
                             Toast.LENGTH_SHORT
                         ).show()
-                        logs.add(if (ok) "ROOT: Superuser access granted!" else "ROOT: Not available on this device.")
+                        logs.add(if (ok) "ROOT: Granted!" else "ROOT: Not available.")
                     }
                 },
                 label = {
@@ -318,39 +271,11 @@ fun UltronLevel4Screen(
                 }
             )
             AssistChip(
-                onClick = {
-                    val next = !alwaysOn
-                    AgentState.alwaysOn.value = next
-                    if (next) AgentForegroundService.startStandby(context)
-                    else AgentForegroundService.exitService(context)
-                },
-                label = {
-                    Text(
-                        if (alwaysOn) "KEEP ON" else "AUTO OFF",
-                        color = if (alwaysOn) Color(0xFF38BDF8) else Color(0xFF888888),
-                        fontSize = 10.5.sp
-                    )
-                }
-            )
-            AssistChip(
                 onClick = openBatterySettings,
                 label = { Text("NO KILL", color = Color(0xFF38BDF8), fontSize = 10.5.sp) }
             )
             AssistChip(
-                onClick = { agentMode = !agentMode },
-                label = {
-                    Text(
-                        if (agentMode) "AGENT" else "CHAT",
-                        color = if (agentMode) Color(0xFFFF9500) else Color(0xFF00E5FF),
-                        fontSize = 10.5.sp
-                    )
-                }
-            )
-            AssistChip(
-                onClick = {
-                    voiceEnabled = !voiceEnabled
-                    if (!voiceEnabled) stopSpeak()
-                },
+                onClick = { AgentState.voiceEnabled.value = !voiceEnabled },
                 label = {
                     Text(
                         if (voiceEnabled) "VOICE" else "MUTE",
@@ -361,40 +286,53 @@ fun UltronLevel4Screen(
             )
             AssistChip(
                 onClick = {
-                    history.clear()
+                    AgentState.recentChat.clear()
                     logs.clear()
-                    logs.add("Log cleared. Standby active.")
+                    logs.add("Memory cleared.")
                 },
                 label = { Text("CLR", color = Color(0xFFFF6B6B), fontSize = 10.5.sp) }
             )
         }
 
-        Box(modifier = Modifier.size(118.dp), contentAlignment = Alignment.Center) {
+        // Tap-to-Talk Glowing Core
+        Box(
+            modifier = Modifier
+                .size(134.dp)
+                .clickable { toggleLive() },
+            contentAlignment = Alignment.Center
+        ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val glow = if (busy) Color(0xAA00E5FF) else Color(0xAAFF2D20)
-                val fade = if (busy) Color(0x2200E5FF) else Color(0x22FF2D20)
+                val glow = coreColor.copy(alpha = 0.65f)
+                val fade = coreColor.copy(alpha = 0.14f)
                 drawCircle(
                     brush = Brush.radialGradient(listOf(glow, fade, Color.Transparent)),
                     radius = (size.minDimension / 2f) * pulse
                 )
                 drawCircle(
-                    color = if (busy) Color(0xFF00E5FF) else Color(0xFFFF3B30),
-                    radius = size.minDimension * 0.30f,
+                    color = coreColor,
+                    radius = size.minDimension * 0.31f,
                     style = Stroke(width = 4.5f)
                 )
                 drawCircle(
-                    color = if (busy) Color(0xFFFF3B30) else Color(0xFF00E5FF),
-                    radius = size.minDimension * 0.16f * pulse,
-                    style = Stroke(width = 3f)
+                    color = Color.White.copy(alpha = 0.85f),
+                    radius = size.minDimension * 0.14f * pulse,
+                    style = Stroke(width = 2.5f)
                 )
             }
             Text(
-                if (busy) "ACTING" else if (alwaysOn) "STANDBY" else "IDLE",
+                AgentState.status.value,
                 color = Color.White,
                 fontSize = 8.5.sp,
-                letterSpacing = 1.5.sp
+                letterSpacing = 1.4.sp
             )
         }
+
+        Text(
+            text = if (liveMic) "Tap core to mute  •  Say \"Ultron\" anytime!" else "Tap glowing core to go LIVE hands-free",
+            color = Color(0xFF8B949E),
+            fontSize = 10.5.sp,
+            modifier = Modifier.padding(bottom = 8.dp)
+        )
 
         LazyColumn(
             state = listState,
@@ -407,9 +345,9 @@ fun UltronLevel4Screen(
         ) {
             items(logs) { line ->
                 val color = when {
-                    line.startsWith("YOU:") -> Color(0xFF00E5FF)
+                    line.startsWith("YOU") -> Color(0xFF00E5FF)
                     line.startsWith("DONE:") || line.startsWith("ULTRON:") -> Color(0xFFFFD166)
-                    line.startsWith("ERROR:") || line.startsWith("STOPPED") -> Color(0xFFFF5252)
+                    line.startsWith("ERROR:") -> Color(0xFFFF5252)
                     line.startsWith("ASK USER:") || line.startsWith("ROOT:") -> Color(0xFFFF9500)
                     line.startsWith("  ↳") -> Color(0xFF4ADE80)
                     else -> Color(0xFFA0AAB8)
@@ -435,40 +373,27 @@ fun UltronLevel4Screen(
                 onValueChange = { input = it },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                placeholder = {
-                    Text(if (agentMode) "Ex: WiFi off / Open YT..." else "Ask ULTRON...", fontSize = 12.sp)
-                },
+                placeholder = { Text("Type or just speak 'Ultron'...", fontSize = 12.sp) },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White,
-                    focusedBorderColor = Color(0xFFFF3B30),
+                    focusedBorderColor = coreColor,
                     unfocusedBorderColor = Color(0xFF333A45)
                 )
             )
-            FilledTonalButton(
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 14.dp),
-                onClick = {
-                    val granted = ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.RECORD_AUDIO
-                    ) == PackageManager.PERMISSION_GRANTED
-                    if (granted) launchSpeech()
-                    else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            ) {
-                Text("MIC", fontSize = 11.sp)
-            }
             Button(
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (busy) Color(0xFFB71C1C) else Color(0xFFFF3B30)
                 ),
                 onClick = {
                     if (busy) {
                         AgentForegroundService.stopTask(context)
-                        chatBusy = false
-                    } else {
-                        submitGoal(input)
+                    } else if (input.isNotBlank()) {
+                        val goal = input.trim()
+                        input = ""
+                        logs.add("YOU: $goal")
+                        AgentForegroundService.sendGoal(context, goal)
                     }
                 }
             ) {
