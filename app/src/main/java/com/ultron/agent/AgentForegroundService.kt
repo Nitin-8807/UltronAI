@@ -1,204 +1,482 @@
 package com.ultron.agent
+
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.*
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioManager
-import android.os.*
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
 import android.widget.Toast
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import java.io.File
-import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.*
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 object AgentState {
-    val logs = mutableStateListOf<String>(); val recentChat = mutableStateListOf<ChatTurn>()
+    val logs = mutableStateListOf<String>()
+    val recentChat = mutableStateListOf<ChatTurn>()
     val pendingAttachment = mutableStateOf<UltronAttachment?>(null)
-    val busy = mutableStateOf(false); val autoReels = mutableStateOf(false); val recordingHd = mutableStateOf(false)
-    val downloadingModel = mutableStateOf(false); val modelReady = mutableStateOf(false)
-    val serviceActive = mutableStateOf(false); val liveMicEnabled = mutableStateOf(false); val directMode = mutableStateOf(false)
-    val keep24x7 = mutableStateOf(true); val neuralVoiceEnabled = mutableStateOf(true); val voiceFxEnabled = mutableStateOf(false)
-    val voiceName = mutableStateOf("Algenib"); val readMessages = mutableStateOf(true)
-    val orbState = mutableStateOf(OrbState.STANDBY); val voiceEnabled = mutableStateOf(true)
-    val rootGranted = mutableStateOf(false); val status = mutableStateOf("STANDBY")
+    val busy = mutableStateOf(false)
+    val autoReels = mutableStateOf(false)
+    val recordingHd = mutableStateOf(false)
+    val downloadingModel = mutableStateOf(false)
+    val modelReady = mutableStateOf(false)
+    val serviceActive = mutableStateOf(false)
+    val liveMicEnabled = mutableStateOf(false)
+    val directMode = mutableStateOf(false)
+    val keep24x7 = mutableStateOf(true)
+    val voiceFxEnabled = mutableStateOf(false)
+    val neuralVoiceEnabled = mutableStateOf(true)
+    val voiceName = mutableStateOf(UltronConfig.DEFAULT_VOICE)
+    val readMessages = mutableStateOf(true)
+    val orbState = mutableStateOf(OrbState.STANDBY)
+    val voiceEnabled = mutableStateOf(true)
+    val rootGranted = mutableStateOf(false)
+    val status = mutableStateOf("STANDBY")
+    val hybridMode = mutableStateOf(AssistantMode.OFFLINE_LOCAL)
     val pendingConfirm = mutableStateOf<Pair<String, CompletableDeferred<Boolean>>?>(null)
 }
 
-class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
+class AgentForegroundService : Service() {
     companion object {
-        private const val CH = "ultron_live_channel"; private const val NID = 707
-        private const val A_STBY = "u.STBY"; private const val A_GOAL = "u.GOAL"; private const val A_VISION = "u.VIS"
-        private const val A_LIVE = "u.LIVE"; private const val A_WAKE = "u.WAKE"; private const val A_247 = "u.247"
-        private const val A_MSG = "u.MSG"; private const val A_STOP = "u.STOP"; private const val A_ORB = "u.ORB"
-        private const val A_EXIT = "u.EXIT"; private const val A_REELS = "u.REELS"
-        private val wakeRx = Regex("""\b(hey\s+|ok\s+|hi\s+|oye\s+|hello\s+)?(ultron|altron|altran|oltron|eltron|all\s*tron|ultra\s*on|ul\s*tron|ultra|jarvis|jar\s*vis)\b""", RegexOption.IGNORE_CASE)
-        private val hindiRx = Regex("""[\u0900-\u097F]""")
-        fun startStandby(c: Context, autoStartLive: Boolean = false) = try { ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_STBY; putExtra("auto", autoStartLive) }) } catch (_: Exception) {}
-        fun sendGoal(c: Context, g: String) = try { ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_GOAL; putExtra("g", g) }) } catch (_: Exception) {}
-        fun setLiveMic(c: Context, on: Boolean) = try { ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_LIVE; putExtra("on", on) }) } catch (_: Exception) {}
-        fun wakeLive(c: Context) = try { ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_WAKE }) } catch (_: Exception) {}
-        fun startAutoReels(c: Context) { c.startService(Intent(c, AgentForegroundService::class.java).apply { action = A_REELS }) }
-        fun update24x7(c: Context) { c.startService(Intent(c, AgentForegroundService::class.java).apply { action = A_247 }) }
-        fun refreshOrb(c: Context) { c.startService(Intent(c, AgentForegroundService::class.java).apply { action = A_ORB }) }
-        fun stopTask(c: Context) { c.startService(Intent(c, AgentForegroundService::class.java).apply { action = A_STOP }) }
-        fun exitService(c: Context) { c.startService(Intent(c, AgentForegroundService::class.java).apply { action = A_EXIT }) }
+        private const val CH = "ultron_hybrid_channel"
+        private const val NID = 707
+        private const val A_STBY = "u.STBY"
+        private const val A_GOAL = "u.GOAL"
+        private const val A_VISION = "u.VIS"
+        private const val A_LIVE = "u.LIVE"
+        private const val A_WAKE = "u.WAKE"
+        private const val A_247 = "u.247"
+        private const val A_MSG = "u.MSG"
+        private const val A_STOP = "u.STOP"
+        private const val A_ORB = "u.ORB"
+        private const val A_EXIT = "u.EXIT"
+        private const val A_REELS = "u.REELS"
+
+        private fun safeStartFg(c: Context, i: Intent) {
+            try { ContextCompat.startForegroundService(c, i) } catch (_: Exception) {}
+        }
+        private fun safeStart(c: Context, i: Intent) {
+            try { c.startService(i) } catch (_: Exception) {}
+        }
+
+        fun startStandby(c: Context, autoStartLive: Boolean = false) =
+            safeStartFg(c, Intent(c, AgentForegroundService::class.java).apply { action = A_STBY; putExtra("auto", autoStartLive) })
+        fun sendGoal(c: Context, g: String) =
+            safeStartFg(c, Intent(c, AgentForegroundService::class.java).apply { action = A_GOAL; putExtra("g", g) })
+        fun setLiveMic(c: Context, on: Boolean) =
+            safeStartFg(c, Intent(c, AgentForegroundService::class.java).apply { action = A_LIVE; putExtra("on", on) })
+        fun wakeLive(c: Context) =
+            safeStartFg(c, Intent(c, AgentForegroundService::class.java).apply { action = A_WAKE })
+        fun startAutoReels(c: Context) =
+            safeStart(c, Intent(c, AgentForegroundService::class.java).apply { action = A_REELS })
+        fun update24x7(c: Context) =
+            safeStart(c, Intent(c, AgentForegroundService::class.java).apply { action = A_247 })
+        fun refreshOrb(c: Context) =
+            safeStart(c, Intent(c, AgentForegroundService::class.java).apply { action = A_ORB })
+        fun stopTask(c: Context) =
+            safeStart(c, Intent(c, AgentForegroundService::class.java).apply { action = A_STOP })
+        fun exitService(c: Context) =
+            safeStart(c, Intent(c, AgentForegroundService::class.java).apply { action = A_EXIT })
         fun announceIncomingMessage(c: Context, app: String, sender: String, text: String) {
             if (!AgentState.readMessages.value) return
-            try { try { ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_MSG; putExtra("app", app); putExtra("snd", sender); putExtra("txt", text) }) } catch (_: Exception) {}
+            safeStartFg(c, Intent(c, AgentForegroundService::class.java).apply {
+                action = A_MSG; putExtra("app", app); putExtra("snd", sender); putExtra("txt", text)
+            })
         }
     }
-    private val mh = Handler(Looper.getMainLooper()); private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var job: Job? = null; private var reelsJob: Job? = null
-    private lateinit var loop: AgentLoop; private lateinit var orb: FloatingOrb; private lateinit var vosk: VoskWakeEngine
-    private lateinit var audioManager: AudioManager; private var cpuWl: PowerManager.WakeLock? = null
-    private var tts: TextToSpeech? = null; private var ttsReady = false
-    private val waiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
-    @Volatile private var lastWake = 0L; @Volatile private var lastAutoFinish = 0L; @Volatile private var hdRec = false
-    private var speaking = false; private var liveConvoUntil = 0L
 
-    private val watchdog = object : Runnable {
-        override fun run() {
-            val now = System.currentTimeMillis(); val media = try { audioManager.isMusicActive } catch (_: Exception) { false }
-            if (AgentState.liveMicEnabled.value && !speaking && !AgentState.busy.value && !hdRec && (now - lastAutoFinish > 2200L)) {
-                if ((AgentState.directMode.value && !media) || (now < liveConvoUntil && !media)) triggerHd(true, 5500L)
-                else if (!vosk.isRunning() && VoskModelManager.isReady(applicationContext)) restartVosk()
-            }; mh.postDelayed(this, 3600L)
-        }
-    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var hybrid: HybridAssistantManager
+    private lateinit var loop: AgentLoop
+    private lateinit var orb: FloatingOrb
+    private var actionJob: Job? = null
+    private var reelsJob: Job? = null
+    private var offlineRecJob: Job? = null
+    private var cpuWl: PowerManager.WakeLock? = null
 
     override fun onCreate() {
-        super.onCreate(); CursorController.init(applicationContext); audioManager = getSystemService(AudioManager::class.java)
-        loop = AgentLoop(applicationContext); tts = TextToSpeech(this, this)
-        getSystemService(NotificationManager::class.java)?.createNotificationChannel(NotificationChannel(CH, "ULTRON Live", NotificationManager.IMPORTANCE_LOW))
-        AgentState.keep24x7.value = BrainStorage.loadKeep24x7(this); AgentState.neuralVoiceEnabled.value = BrainStorage.loadNeuralVoice(this)
-        AgentState.voiceFxEnabled.value = BrainStorage.loadVoiceFx(this); AgentState.voiceName.value = BrainStorage.loadVoiceName(this)
-        AgentState.readMessages.value = BrainStorage.loadReadMsgs(this); AgentState.modelReady.value = VoskModelManager.isReady(this)
-        orb = FloatingOrb(applicationContext, { bargeInAndTalk() }, { t -> AgentState.logs.add("YOU (ORB): $t"); handleGoal(t, null, false) }, { AgentState.logs.add("YOU (EYE): Observe"); handleGoal("Look closely at this screen and explain concisely.", null, true) }, { startActivity(Intent(this, CameraCaptureActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }, { cancelTask() })
-        vosk = VoskWakeEngine(applicationContext, { mh.post { onWake() } }, { s -> mh.post { if (wakeRx.containsMatchIn(s)) onWake() } }, { e -> mh.post { AgentState.logs.add("WAKE: $e") } })
-        syncWl(); mh.postDelayed(watchdog, 3800L)
+        super.onCreate()
+        CursorController.init(applicationContext)
+        loop = AgentLoop(applicationContext)
+        getSystemService(NotificationManager::class.java)?.createNotificationChannel(
+            NotificationChannel(CH, "ULTRON Hybrid Live", NotificationManager.IMPORTANCE_LOW)
+        )
+
+        hybrid = HybridAssistantManager(
+            context = applicationContext,
+            scope = scope,
+            apiKeyProvider = { BrainStorage.load(applicationContext).apiKey },
+            voiceNameProvider = { UltronConfig.DEFAULT_VOICE }, // "Charon" or "Fenrir"
+            onTranscript = { role, text ->
+                scope.launch(Dispatchers.Main) {
+                    val prefix = if (role == "user") "YOU" else "ULTRON"
+                    AgentState.logs.add("$prefix: $text")
+                    AgentState.recentChat.add(ChatTurn(role == "user", text))
+                    while (AgentState.recentChat.size > 10) AgentState.recentChat.removeAt(0)
+                    updateNotif("$prefix: ${text.take(80)}")
+                }
+            }
+        )
+        hybrid.registerNetworkWatcher()
+
+        scope.launch {
+            hybrid.mode.collect { m ->
+                AgentState.hybridMode.value = m
+                AgentState.orbState.value = when {
+                    AgentState.busy.value -> OrbState.THINKING
+                    m == AssistantMode.ONLINE_LIVE && AgentState.liveMicEnabled.value -> OrbState.LISTENING
+                    else -> OrbState.STANDBY
+                }
+                orb.setState(AgentState.orbState.value)
+            }
+        }
+        scope.launch {
+            hybrid.status.collect { s ->
+                AgentState.status.value = s
+                updateNotif(s)
+            }
+        }
+
+        orb = FloatingOrb(
+            context = applicationContext,
+            onSingleTap = { onTalkOrInterrupt() },
+            onSendChat = { t ->
+                AgentState.logs.add("YOU (ORB): $t")
+                handleCommand(t, forceVision = false)
+            },
+            onAskVision = {
+                AgentState.logs.add("YOU (EYE): Observe screen")
+                handleCommand("Look closely at this screen and explain concisely.", forceVision = true)
+            },
+            onOpenCamera = {
+                try {
+                    startActivity(Intent(this, CameraCaptureActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (_: Exception) {}
+            },
+            onStopTask = { stopAllCurrent() }
+        )
+
+        syncWakeLock()
     }
 
-    private fun runAutoReels() {
-        reelsJob?.cancel(); AgentState.autoReels.value = true; updateUi()
-        reelsJob = scope.launch {
-            val a = PhoneAccessibilityService.instance; val (w, h) = a?.screenSize() ?: (1080 to 2400)
-            for (i in 1..25) {
-                if (!AgentState.autoReels.value) break
-                CursorController.moveAndPulse(w/2, (h*0.72).toInt(), "REEL #$i"); delay(140); CursorController.moveAndPulse(w/2, (h*0.24).toInt(), "SWIPE")
-                if (RootController.isGranted()) RootController.swipe(w/2, (h*0.78).toInt(), w/2, (h*0.24).toInt(), 280) else a?.swipe(w*0.5f, h*0.78f, w*0.5f, h*0.24f, 280)
-                updateNotif("Auto Reels #$i"); delay(4800L)
-            }; AgentState.autoReels.value = false; updateUi()
-        }
-    }
-    private fun bargeInAndTalk() { reelsJob?.cancel(); AgentState.autoReels.value = false; if (speaking || AgentState.busy.value) cancelTask(); liveConvoUntil = System.currentTimeMillis() + 45_000L; wakeScreen(); triggerHd(false, 4800L) }
-    @SuppressLint("WakelockTimeout") private fun syncWl() { val pm = getSystemService(PowerManager::class.java) ?: return; if (AgentState.keep24x7.value && AgentState.liveMicEnabled.value) { if (cpuWl == null) cpuWl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "UltronOS::24x7"); if (cpuWl?.isHeld == false) try { cpuWl?.acquire() } catch (_: Exception) {} } else try { if (cpuWl?.isHeld == true) cpuWl?.release() } catch (_: Exception) {} }
-    @Suppress("DEPRECATION") private fun wakeScreen() { try { val pm = getSystemService(PowerManager::class.java) ?: return; if (!pm.isInteractive) pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "UltronOS::Scr").acquire(6000L) } catch (_: Exception) {} }
-    private fun selectBestVoice(hi: Boolean) { try { val l = if (hi) "hi" else "en"; tts?.voices?.firstOrNull { v -> v.locale.language == l && (v.name.contains("male", true) || v.name.contains("hia", true) || v.name.contains("hid", true) || v.name.contains("end", true) || v.name.contains("tpd", true)) }?.let { tts?.voice = it } ?: run { tts?.language = Locale(l, "IN") } } catch (_: Exception) {} }
-    override fun onInit(st: Int) { if (st == TextToSpeech.SUCCESS) { selectBestVoice(false); tts?.setPitch(0.84f); tts?.setSpeechRate(1.0f); tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() { override fun onStart(id: String?) = Unit; override fun onDone(id: String?) { id?.let { waiters.remove(it)?.complete(true) } }; @Deprecated("Deprecated") override fun onError(id: String?) { id?.let { waiters.remove(it)?.complete(false) } } }); ttsReady = true } }
-    private fun hasMic() = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-    private fun setOrb(s: OrbState) { AgentState.orbState.value = s; orb.setState(s) }
-    private fun updateUi() { val inC = System.currentTimeMillis() < liveConvoUntil; setOrb(when { speaking -> OrbState.SPEAKING; hdRec || inC -> OrbState.LISTENING; AgentState.busy.value || AgentState.autoReels.value -> OrbState.THINKING; else -> OrbState.STANDBY }); AgentState.status.value = when { AgentState.downloadingModel.value -> "DOWNLOAD"; AgentState.autoReels.value -> "REELS"; speaking -> "SPEAKING"; hdRec -> "HEARING"; AgentState.busy.value -> "THINKING"; AgentState.directMode.value && AgentState.liveMicEnabled.value -> "DIRECT"; inC -> "LIVE"; AgentState.liveMicEnabled.value -> "WAKE ON"; else -> "STANDBY" } }
+    private fun hasMic() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
     private fun goFg(txt: String) {
-    val n = buildNotif(txt)
-    try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val t = if (hasMic()) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            startForeground(NID, n, t)
-        } else startForeground(NID, n)
-        AgentState.serviceActive.value = true
-    } catch (_: Exception) {
+        val n = buildNotif(txt)
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            else startForeground(NID, n)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val fgs = if (hasMic()) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                }
+                startForeground(NID, n, fgs)
+            } else {
+                startForeground(NID, n)
+            }
             AgentState.serviceActive.value = true
-        } catch (e2: Exception) { AgentState.logs.add("FG WARN: ${e2.message}") }
-    }
-}
-    private fun onWake() { val now = System.currentTimeMillis(); if (hdRec || speaking || AgentState.busy.value || now - lastWake < 2600L) return; lastWake = now; liveConvoUntil = now + 45_000L; reelsJob?.cancel(); AgentState.autoReels.value = false; wakeScreen(); AgentState.logs.add("WAKE: 'Ultron' detected!"); triggerHd(false, 4800L) }
-    private fun triggerHd(autoFollow: Boolean, waitMs: Long = 4800L) {
-        if (hdRec || AgentState.busy.value || speaking || !hasMic()) return
-        hdRec = true; AgentState.recordingHd.value = true; vosk.stop(); updateUi(); goFg("Listening..."); orb.show()
-        scope.launch {
+        } catch (_: Exception) {
             try {
-                if (!autoFollow) UltronVoiceFX.playWakeChime()
-                val wav = VoiceRecorder.recordCommandWav(waitMs, 1200L, 10_000L); hdRec = false; AgentState.recordingHd.value = false
-                if (wav == null) { restartVosk(); return@launch }
-                val cfg = BrainStorage.load(applicationContext); if (!OfflineBrain.isOnline(applicationContext)) { AgentState.logs.add("OFFLINE: Type command."); restartVosk(); return@launch }
-                if (cfg.provider == "GEMINI") handleGoal("", wav, false)
-                else { AgentState.status.value = "TRANSCRIBE"; setOrb(OrbState.THINKING); val h = try { BrainClient.transcribeGroqWhisper(cfg, wav) } catch (e: CancellationException) { throw e } catch (e: Exception) { AgentState.logs.add("STT ERR: ${e.message}"); restartVosk(); return@launch }; if (h.isBlank()) { restartVosk(); return@launch }; AgentState.logs.add("HEARD: $h"); handleGoal(h, null, false) }
-            } catch (e: CancellationException) { throw e } catch (_: Exception) { restartVosk() } finally { hdRec = false; AgentState.recordingHd.value = false }
-        }
-    }
-    private fun restartVosk() { updateUi(); syncWl(); if (!AgentState.liveMicEnabled.value || speaking || AgentState.busy.value || hdRec || !hasMic()) return; val media = try { audioManager.isMusicActive } catch (_: Exception) { false }; if ((AgentState.directMode.value || System.currentTimeMillis() < liveConvoUntil) && !media) return; if (!VoskModelManager.isReady(this)) return; scope.launch { if (vosk.start()) { updateUi(); updateNotif(if (media) "MEDIA ON — Say 'Ultron'" else "WAKE ON — Say 'Ultron'") } } }
-    private fun enableWake() {
-        if (!hasMic() || AgentState.downloadingModel.value) return; goFg("Starting voice..."); orb.show()
-        scope.launch {
-            if (!AgentState.directMode.value && !VoskModelManager.isReady(applicationContext)) { AgentState.downloadingModel.value = true; updateUi(); val r = VoskModelManager.downloadAndExtract(applicationContext) { m -> mh.post { AgentState.logs.add(m); updateNotif(m) } }; AgentState.downloadingModel.value = false; if (r.isFailure) { AgentState.liveMicEnabled.value = false; AgentState.logs.add("ERR: ${r.exceptionOrNull()?.message}"); updateUi(); return@launch }; AgentState.modelReady.value = true }
-            AgentState.liveMicEnabled.value = true; syncWl(); if (AgentState.directMode.value) { updateUi(); speak("Direct mode on. Bolo bhai.") } else if (vosk.start()) { updateUi(); speak("Ultron live hai. Bula lena.") } else { AgentState.liveMicEnabled.value = false; syncWl(); updateUi() }
-        }
-    }
-    private fun speak(txt: String, keepConvo: Boolean = false) {
-        if (!AgentState.voiceEnabled.value || txt.isBlank()) { if (keepConvo) liveConvoUntil = System.currentTimeMillis() + 45_000L; restartVosk(); return }
-        scope.launch {
-            speaking = true; vosk.stop(); updateUi()
-            try {
-                if (AgentState.neuralVoiceEnabled.value && GeminiLiveVoice.speakHuman(applicationContext, BrainStorage.load(applicationContext), txt, AgentState.voiceFxEnabled.value)) return@launch
-                if (!ttsReady) return@launch; val clean = txt.take(380); val id = "u_${System.currentTimeMillis()}"
-                selectBestVoice(hindiRx.containsMatchIn(clean)); tts?.setSpeechRate(1.0f)
-                if (AgentState.voiceFxEnabled.value) { val f = File(cacheDir, "u_tmp.wav"); if (f.exists()) f.delete(); val d = CompletableDeferred<Boolean>(); waiters[id] = d; val ok = if (tts?.synthesizeToFile(clean, null, f, id) == TextToSpeech.SUCCESS) withTimeoutOrNull(8500L) { d.await() } == true else false; waiters.remove(id); if (ok && UltronVoiceFX.playWithUltronFx(f)) { f.delete(); return@launch } }
-                val d = CompletableDeferred<Boolean>(); waiters[id] = d; tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, id); withTimeoutOrNull(12000L) { d.await() }; waiters.remove(id)
-            } finally {
-                speaking = false; if (keepConvo) liveConvoUntil = System.currentTimeMillis() + 45_000L; updateUi()
-                val media = try { audioManager.isMusicActive } catch (_: Exception) { false }
-                if (!media && (AgentState.directMode.value || System.currentTimeMillis() < liveConvoUntil) && AgentState.liveMicEnabled.value && !AgentState.busy.value) { delay(380); triggerHd(true, 6000L) } else restartVosk()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } else {
+                    startForeground(NID, n)
+                }
+                AgentState.serviceActive.value = true
+            } catch (e: Exception) {
+                AgentState.logs.add("FG WARN: ${e.message}")
             }
         }
     }
-    private fun handleGoal(goal: String, wav: ByteArray?, forceVision: Boolean) {
-        vosk.stop(); job?.cancel(); AgentState.busy.value = true; updateUi(); updateNotif("Planning...")
-        val att = AgentState.pendingAttachment.value; if (att != null) AgentState.pendingAttachment.value = null
-        job = scope.launch {
-            var heard = goal; var reply = ""; var spoke = false
-            try {
-                reply = loop.run(BrainStorage.load(applicationContext), goal, wav, forceVision, att, AgentState.recentChat.toList(),
-                    { h -> heard = h; AgentState.logs.add("HEARD: $h") }, { l -> AgentState.logs.add(l); updateNotif(l.take(90)) },
-                    { cmd -> val d = CompletableDeferred<Boolean>(); AgentState.pendingConfirm.value = cmd to d; Toast.makeText(applicationContext, "Open ULTRON to Allow/Deny root!", Toast.LENGTH_LONG).show(); val ok = withTimeoutOrNull(45000) { d.await() } ?: false; AgentState.pendingConfirm.value = null; ok },
-                    { m -> if (m.isNotBlank()) { spoke = true; Toast.makeText(applicationContext, "ULTRON: $m", Toast.LENGTH_SHORT).show(); val media = try { audioManager.isMusicActive } catch (_: Exception) { false }; speak(m, !media && AgentState.liveMicEnabled.value && (AgentState.directMode.value || System.currentTimeMillis() < liveConvoUntil)) } })
-                if (heard.isNotBlank() && reply.isNotBlank()) { AgentState.recentChat.add(ChatTurn(true, heard)); AgentState.recentChat.add(ChatTurn(false, reply)); while (AgentState.recentChat.size > 12) AgentState.recentChat.removeAt(0) }
-            } finally { lastAutoFinish = System.currentTimeMillis(); AgentState.busy.value = false; updateUi(); if (!spoke && !speaking) restartVosk() }
+
+    @SuppressLint("WakelockTimeout")
+    private fun syncWakeLock() {
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        if (AgentState.keep24x7.value && AgentState.liveMicEnabled.value) {
+            if (cpuWl == null) cpuWl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "UltronOS::Hybrid247")
+            if (cpuWl?.isHeld == false) try { cpuWl?.acquire() } catch (_: Exception) {}
+        } else {
+            try { if (cpuWl?.isHeld == true) cpuWl?.release() } catch (_: Exception) {}
         }
     }
-    private fun cancelTask() { reelsJob?.cancel(); AgentState.autoReels.value = false; VoiceRecorder.abort(); GeminiLiveVoice.stop(); UltronVoiceFX.stopPlayback(); CursorController.hide(); loop.stop(); job?.cancel(); AgentState.pendingConfirm.value?.second?.complete(false); AgentState.pendingConfirm.value = null; AgentState.busy.value = false; hdRec = false; AgentState.recordingHd.value = false; tts?.stop(); waiters.values.forEach { it.complete(false) }; waiters.clear(); speaking = false; restartVosk() }
+
+    private fun onTalkOrInterrupt() {
+        reelsJob?.cancel()
+        AgentState.autoReels.value = false
+        hybrid.bargeInInterrupt()
+        if (!hasMic()) {
+            Toast.makeText(applicationContext, "Allow Microphone permission in Settings", Toast.LENGTH_SHORT).show()
+            return
+        }
+        goFg("Hybrid Live Active")
+        orb.show()
+        if (hybrid.mode.value == AssistantMode.ONLINE_LIVE) {
+            AgentState.liveMicEnabled.value = true
+            syncWakeLock()
+            hybrid.startSession()
+        } else {
+            recordOfflineTurn()
+        }
+    }
+
+    private fun recordOfflineTurn() {
+        offlineRecJob?.cancel()
+        AgentState.recordingHd.value = true
+        orb.setState(OrbState.LISTENING)
+        AgentState.status.value = "OFFLINE LISTENING"
+        offlineRecJob = scope.launch {
+            try {
+                val wav = VoiceRecorder.recordCommandWav(maxWaitForSpeechMs = 4500L, silenceStopMs = 1200L, maxRecordMs = 9500L)
+                if (wav != null && wav.size > 44) {
+                    val pcm = wavToShortArray(wav)
+                    hybrid.processOfflineAudio(pcm)
+                } else {
+                    AgentState.status.value = "OFFLINE STANDBY"
+                }
+            } finally {
+                AgentState.recordingHd.value = false
+                orb.setState(OrbState.STANDBY)
+            }
+        }
+    }
+
+    private fun wavToShortArray(wav: ByteArray): ShortArray {
+        val pcmLen = (wav.size - 44).coerceAtLeast(0)
+        val count = pcmLen / 2
+        val out = ShortArray(count)
+        ByteBuffer.wrap(wav, 44, count * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(out)
+        return out
+    }
+
+    private fun runAutoReels() {
+        reelsJob?.cancel()
+        AgentState.autoReels.value = true
+        reelsJob = scope.launch {
+            val a = PhoneAccessibilityService.instance
+            val (w, h) = a?.screenSize() ?: (1080 to 2400)
+            for (i in 1..25) {
+                if (!AgentState.autoReels.value) break
+                CursorController.moveAndPulse(w / 2, (h * 0.72).toInt(), "REEL #$i")
+                delay(140)
+                CursorController.moveAndPulse(w / 2, (h * 0.24).toInt(), "SWIPE")
+                if (RootController.isGranted()) RootController.swipe(w / 2, (h * 0.78).toInt(), w / 2, (h * 0.24).toInt(), 280)
+                else a?.swipe(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.24f, 280)
+                updateNotif("Auto Reels #$i")
+                delay(4800L)
+            }
+            AgentState.autoReels.value = false
+        }
+    }
+
+    private fun isPhoneControlIntent(text: String): Boolean {
+        val t = text.lowercase()
+        return listOf(
+            "open ", "khol", "uninstall", "hotspot", "wifi", "bluetooth", "torch", "flash",
+            "volume", "battery", "scroll", "reels", "click ", "tap ", "press ", "dabao",
+            "back", "home", "recents", "notification", "camera", "reply", "screen"
+        ).any { t.contains(it) }
+    }
+
+    private fun handleCommand(goal: String, forceVision: Boolean) {
+        val att = AgentState.pendingAttachment.value
+        if (att != null) AgentState.pendingAttachment.value = null
+
+        // Instant local device actions (torch, battery, time, volume, reels, app open)
+        if (att == null && !forceVision) {
+            val quick = OfflineBrain.tryHandleOffline(applicationContext, goal, forceOffline = false)
+            if (quick != null) {
+                AgentState.logs.add("LOCAL: $quick")
+                hybrid.memory.addUser(goal)
+                hybrid.memory.addAssistant(quick)
+                if (hybrid.mode.value == AssistantMode.ONLINE_LIVE) {
+                    hybrid.sendText("Confirm in 1 short Hinglish line: $quick")
+                }
+                return
+            }
+        }
+
+        // Pure chat / Q&A -> straight to Hybrid Voice Engine (Gemini Live 24kHz OR llama.cpp + Piper!)
+        if (!forceVision && att == null && !isPhoneControlIntent(goal)) {
+            hybrid.sendText(goal)
+            return
+        }
+
+        // Multi-step phone control / Camera / File / Vision -> AgentLoop + speaks final result via Hybrid!
+        actionJob?.cancel()
+        AgentState.busy.value = true
+        orb.setState(OrbState.THINKING)
+        actionJob = scope.launch {
+            try {
+                loop.run(
+                    config = BrainStorage.load(applicationContext),
+                    initialGoal = goal,
+                    initialAudioWav = null,
+                    forceVision = forceVision,
+                    attachment = att,
+                    recentChat = AgentState.recentChat.toList(),
+                    onHeard = { h -> AgentState.logs.add("HEARD: $h") },
+                    onLog = { l -> AgentState.logs.add(l); updateNotif(l.take(90)) },
+                    onConfirmRoot = { cmd ->
+                        val d = CompletableDeferred<Boolean>()
+                        AgentState.pendingConfirm.value = cmd to d
+                        Toast.makeText(applicationContext, "Open ULTRON to Allow/Deny root!", Toast.LENGTH_LONG).show()
+                        val ok = withTimeoutOrNull(45_000) { d.await() } ?: false
+                        AgentState.pendingConfirm.value = null
+                        ok
+                    },
+                    onFinishSpeak = { msg ->
+                        if (msg.isNotBlank()) {
+                            Toast.makeText(applicationContext, "ULTRON: $msg", Toast.LENGTH_SHORT).show()
+                            if (hybrid.mode.value == AssistantMode.ONLINE_LIVE) {
+                                hybrid.sendText("Say this naturally to Nitin in 1 short line: $msg")
+                            } else {
+                                AgentState.logs.add("ULTRON: $msg")
+                            }
+                        }
+                    }
+                )
+            } finally {
+                AgentState.busy.value = false
+                orb.setState(OrbState.STANDBY)
+            }
+        }
+    }
+
+    private fun stopAllCurrent() {
+        reelsJob?.cancel(); AgentState.autoReels.value = false
+        offlineRecJob?.cancel(); VoiceRecorder.abort()
+        actionJob?.cancel(); loop.stop()
+        hybrid.bargeInInterrupt()
+        CursorController.hide()
+        AgentState.pendingConfirm.value?.second?.complete(false)
+        AgentState.pendingConfirm.value = null
+        AgentState.busy.value = false
+        AgentState.recordingHd.value = false
+        orb.setState(OrbState.STANDBY)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            A_EXIT -> { AgentState.liveMicEnabled.value = false; liveConvoUntil = 0L; cancelTask(); vosk.stop(); syncWl(); orb.hide(); AgentState.serviceActive.value = false; AgentState.status.value = "OFF"; stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
-            A_STOP -> { liveConvoUntil = 0L; cancelTask(); updateNotif("Stopped — Active") }
-            A_REELS -> runAutoReels(); A_ORB -> orb.show(); A_247 -> syncWl()
-            A_STBY -> { goFg("Say 'Ultron' • 2x Tap Orb = Chat"); orb.show(); updateUi(); if (intent.getBooleanExtra("auto", false)) enableWake() }
-            A_WAKE -> bargeInAndTalk()
-            A_MSG -> { val snd = intent.getStringExtra("snd").orEmpty(); val txt = intent.getStringExtra("txt").orEmpty(); val app = intent.getStringExtra("app").orEmpty(); if (snd.isNotBlank() && !AgentState.busy.value && !hdRec && !speaking) { wakeScreen(); goFg("Msg from $snd"); orb.show(); AgentState.logs.add("MSG [$app] $snd: $txt"); speak("Sun, $snd ka $app message aaya hai: ${txt.take(80)}. Reply karoon?", false) } }
-            A_LIVE -> if (intent.getBooleanExtra("on", !AgentState.liveMicEnabled.value)) enableWake() else { AgentState.liveMicEnabled.value = false; liveConvoUntil = 0L; VoiceRecorder.abort(); vosk.stop(); syncWl(); updateUi() }
-            A_GOAL -> { val g = intent.getStringExtra("g").orEmpty(); if (g.isNotBlank()) { goFg("Working: $g"); orb.show(); handleGoal(g, null, false) } }
-            A_VISION -> { goFg("Observing..."); orb.show(); handleGoal("Observe screen and help concisely.", null, true) }
-        }; return START_STICKY
+            A_EXIT -> {
+                AgentState.liveMicEnabled.value = false
+                stopAllCurrent()
+                hybrid.stopSession()
+                syncWakeLock()
+                orb.hide()
+                AgentState.serviceActive.value = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+            A_STOP -> {
+                stopAllCurrent()
+                updateNotif("Stopped — Hybrid Ready")
+            }
+            A_REELS -> runAutoReels()
+            A_ORB -> orb.show()
+            A_247 -> syncWakeLock()
+            A_STBY -> {
+                goFg("Hybrid Ready — Tap Orb to Talk")
+                orb.show()
+                if (intent.getBooleanExtra("auto", false) && hasMic()) {
+                    AgentState.liveMicEnabled.value = true
+                    syncWakeLock()
+                    hybrid.startSession()
+                }
+            }
+            A_WAKE -> onTalkOrInterrupt()
+            A_LIVE -> {
+                val on = intent.getBooleanExtra("on", !AgentState.liveMicEnabled.value)
+                AgentState.liveMicEnabled.value = on
+                syncWakeLock()
+                if (on) {
+                    goFg("Hybrid Live ON")
+                    orb.show()
+                    hybrid.startSession()
+                } else {
+                    offlineRecJob?.cancel()
+                    VoiceRecorder.abort()
+                    hybrid.stopSession()
+                    updateNotif("STANDBY — Tap TALK")
+                }
+            }
+            A_MSG -> {
+                val snd = intent.getStringExtra("snd").orEmpty()
+                val txt = intent.getStringExtra("txt").orEmpty()
+                val app = intent.getStringExtra("app").orEmpty()
+                if (snd.isNotBlank() && !AgentState.busy.value) {
+                    goFg("Message from $snd")
+                    AgentState.logs.add("MSG [$app] $snd: $txt")
+                    hybrid.sendText("Nitin ko batao ki $snd ka $app message aaya hai: '$txt'. Puchho ki reply bhejna hai kya.")
+                }
+            }
+            A_GOAL -> {
+                val g = intent.getStringExtra("g").orEmpty()
+                if (g.isNotBlank()) {
+                    goFg("Working: ${g.take(40)}")
+                    orb.show()
+                    handleCommand(g, forceVision = false)
+                }
+            }
+            A_VISION -> {
+                goFg("Observing screen...")
+                orb.show()
+                handleCommand("Look at this screen and help concisely.", forceVision = true)
+            }
+        }
+        return START_STICKY
     }
-    private fun updateNotif(t: String) { getSystemService(NotificationManager::class.java)?.notify(NID, buildNotif(t)) }
+
+    private fun updateNotif(t: String) {
+        try { getSystemService(NotificationManager::class.java)?.notify(NID, buildNotif(t)) } catch (_: Exception) {}
+    }
+
     private fun buildNotif(t: String): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val talk = PendingIntent.getService(this, 1, Intent(this, AgentForegroundService::class.java).apply { action = A_WAKE }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 2, Intent(this, AgentForegroundService::class.java).apply { action = A_STOP }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val exit = PendingIntent.getService(this, 3, Intent(this, AgentForegroundService::class.java).apply { action = A_EXIT }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        return NotificationCompat.Builder(this, CH).setSmallIcon(android.R.drawable.ic_menu_compass).setContentTitle("ULTRON — ${AgentState.status.value}").setContentText(t).setContentIntent(open).setOngoing(true).addAction(0, "TALK", talk).addAction(0, "STOP", stop).addAction(0, "EXIT", exit).build()
+        return NotificationCompat.Builder(this, CH)
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setContentTitle("ULTRON ${AgentState.hybridMode.value.name}")
+            .setContentText(t)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .addAction(0, "TALK", talk)
+            .addAction(0, "STOP", stop)
+            .addAction(0, "EXIT", exit)
+            .build()
     }
+
     override fun onBind(i: Intent?): IBinder? = null
-    override fun onDestroy() { mh.removeCallbacks(watchdog); AgentState.liveMicEnabled.value = false; cancelTask(); vosk.destroy(); try { if (cpuWl?.isHeld == true) cpuWl?.release() } catch (_: Exception) {}; orb.hide(); scope.cancel(); AgentState.serviceActive.value = false; tts?.stop(); tts?.shutdown(); super.onDestroy() }
+
+    override fun onDestroy() {
+        stopAllCurrent()
+        hybrid.destroy()
+        try { if (cpuWl?.isHeld == true) cpuWl?.release() } catch (_: Exception) {}
+        orb.hide()
+        scope.cancel()
+        AgentState.serviceActive.value = false
+        super.onDestroy()
+    }
 }
