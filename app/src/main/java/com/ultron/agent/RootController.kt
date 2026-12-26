@@ -14,11 +14,19 @@ object SafetyGuard {
 
 object RootController {
     @Volatile private var init = false
-    private fun ensureInit() { if (!init) { init = true; try { Shell.setDefaultBuilder(Shell.Builder.create().setTimeout(10)) } catch (_: Exception) {} } }
+    private fun ensureInit() {
+        if (!init) {
+            init = true
+            try { Shell.setDefaultBuilder(Shell.Builder.create().setTimeout(10)) } catch (_: Exception) {}
+        }
+    }
     fun isGranted(): Boolean = try { Shell.isAppGrantedRoot() == true } catch (_: Exception) { false }
-    suspend fun requestRoot(): Boolean = withContext(Dispatchers.IO) { ensureInit(); try { Shell.getShell().isRoot } catch (_: Exception) { false } }
+    suspend fun requestRoot(): Boolean = withContext(Dispatchers.IO) {
+        ensureInit(); try { Shell.getShell().isRoot } catch (_: Exception) { false }
+    }
     suspend fun exec(cmd: String): Result<String> = withContext(Dispatchers.IO) {
-        ensureInit(); if (!isGranted()) return@withContext Result.failure(IllegalStateException("Root not granted"))
+        ensureInit()
+        if (!isGranted()) return@withContext Result.failure(IllegalStateException("Root not granted"))
         val out = ArrayList<String>(); val err = ArrayList<String>()
         val res = Shell.cmd(cmd).to(out, err).exec()
         val msg = (out + err).joinToString("\n").trim()

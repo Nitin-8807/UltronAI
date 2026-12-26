@@ -19,15 +19,20 @@ class CameraCaptureActivity : ComponentActivity() {
                 val sc = if (bmp.width > 640) Bitmap.createScaledBitmap(bmp, 640, (bmp.height * 640 / bmp.width).coerceAtLeast(1), true) else bmp
                 val bos = ByteArrayOutputStream(); sc.compress(Bitmap.CompressFormat.JPEG, 70, bos)
                 AgentState.pendingAttachment.value = UltronAttachment("camera.jpg", "image/jpeg", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP), null)
-                AgentState.logs.add("CAM: Photo captured!"); AgentForegroundService.sendGoal(applicationContext, prompt)
+                AgentState.logs.add("CAM: Photo captured!")
+                AgentForegroundService.sendGoal(applicationContext, prompt)
             } catch (e: Exception) { AgentState.logs.add("CAM ERR: ${e.message}") }
-        }; finish()
+        }
+        finish()
     }
-    private val permL = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok -> if (ok) camL.launch(null) else { Toast.makeText(this, "Camera permission denied", Toast.LENGTH_SHORT).show(); finish() } }
+    private val permL = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) camL.launch(null) else { Toast.makeText(this, "Camera permission denied", Toast.LENGTH_SHORT).show(); finish() }
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         intent?.getStringExtra(EXTRA_PROMPT)?.takeIf { it.isNotBlank() }?.let { prompt = it }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) try { camL.launch(null) } catch (_: Exception) { finish() }
-        else permL.launch(Manifest.permission.CAMERA)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            try { camL.launch(null) } catch (_: Exception) { finish() }
+        } else permL.launch(Manifest.permission.CAMERA)
     }
 }

@@ -84,9 +84,9 @@ class PhoneAccessibilityService : AccessibilityService() {
     }
     fun clickNode(id: Int): Boolean { var t: AccessibilityNodeInfo? = nodeCache[id] ?: return false; while (t != null && !t.isClickable) t = t.parent; return t?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true }
     fun typeInNode(id: Int?, text: String, pressEnter: Boolean): Boolean {
-        val t = if (id != null) nodeCache[id] else rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
-        val ok = t?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }) == true
-        if (ok && pressEnter && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) t?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        val t = (if (id != null) nodeCache[id] else rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)) ?: return false
+        val ok = t.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) })
+        if (ok && pressEnter && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) t.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         return ok
     }
     suspend fun tap(x: Float, y: Float): Boolean = suspendCancellableCoroutine { cont ->

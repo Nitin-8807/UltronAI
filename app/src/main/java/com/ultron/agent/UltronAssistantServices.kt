@@ -9,9 +9,15 @@ import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
 
 class UltronVoiceInteractionService : VoiceInteractionService() { override fun onReady() { super.onReady() } }
-class UltronVoiceSessionService : VoiceInteractionSessionService() { override fun onNewSession(args: Bundle?): VoiceInteractionSession = UltronVoiceSession(this) }
+class UltronVoiceSessionService : VoiceInteractionSessionService() {
+    override fun onNewSession(args: Bundle?): VoiceInteractionSession = UltronVoiceSession(this)
+}
 class UltronVoiceSession(context: Context) : VoiceInteractionSession(context) {
-    override fun onShow(args: Bundle?, showFlags: Int) { super.onShow(args, showFlags); AgentForegroundService.wakeLive(context); hide() }
+    override fun onShow(args: Bundle?, showFlags: Int) {
+        super.onShow(args, showFlags)
+        AgentForegroundService.wakeLive(context)
+        hide()
+    }
 }
 class UltronRecognitionService : RecognitionService() {
     override fun onStartListening(recognizerIntent: Intent?, listener: Callback?) { listener?.error(SpeechRecognizer.ERROR_CLIENT) }
