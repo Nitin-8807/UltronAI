@@ -42,10 +42,10 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
         private const val A_EXIT = "u.EXIT"; private const val A_REELS = "u.REELS"
         private val wakeRx = Regex("""\b(hey\s+|ok\s+|hi\s+|oye\s+|hello\s+)?(ultron|altron|altran|oltron|eltron|all\s*tron|ultra\s*on|ul\s*tron|ultra|jarvis|jar\s*vis)\b""", RegexOption.IGNORE_CASE)
         private val hindiRx = Regex("""[\u0900-\u097F]""")
-        fun startStandby(c: Context, autoStartLive: Boolean = false) = ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_STBY; putExtra("auto", autoStartLive) })
-        fun sendGoal(c: Context, g: String) = ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_GOAL; putExtra("g", g) })
-        fun setLiveMic(c: Context, on: Boolean) = ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_LIVE; putExtra("on", on) })
-        fun wakeLive(c: Context) = ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_WAKE })
+        fun startStandby(c: Context, autoStartLive: Boolean = false) = try { ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_STBY; putExtra("auto", autoStartLive) }) } catch (_: Exception) {}
+        fun sendGoal(c: Context, g: String) = try { ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_GOAL; putExtra("g", g) }) } catch (_: Exception) {}
+        fun setLiveMic(c: Context, on: Boolean) = try { ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_LIVE; putExtra("on", on) }) } catch (_: Exception) {}
+        fun wakeLive(c: Context) = try { ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_WAKE }) } catch (_: Exception) {}
         fun startAutoReels(c: Context) { c.startService(Intent(c, AgentForegroundService::class.java).apply { action = A_REELS }) }
         fun update24x7(c: Context) { c.startService(Intent(c, AgentForegroundService::class.java).apply { action = A_247 }) }
         fun refreshOrb(c: Context) { c.startService(Intent(c, AgentForegroundService::class.java).apply { action = A_ORB }) }
@@ -53,7 +53,7 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
         fun exitService(c: Context) { c.startService(Intent(c, AgentForegroundService::class.java).apply { action = A_EXIT }) }
         fun announceIncomingMessage(c: Context, app: String, sender: String, text: String) {
             if (!AgentState.readMessages.value) return
-            try { ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_MSG; putExtra("app", app); putExtra("snd", sender); putExtra("txt", text) }) } catch (_: Exception) {}
+            try { try { ContextCompat.startForegroundService(c, Intent(c, AgentForegroundService::class.java).apply { action = A_MSG; putExtra("app", app); putExtra("snd", sender); putExtra("txt", text) }) } catch (_: Exception) {}
         }
     }
     private val mh = Handler(Looper.getMainLooper()); private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -107,7 +107,22 @@ class AgentForegroundService : Service(), TextToSpeech.OnInitListener {
     private fun hasMic() = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     private fun setOrb(s: OrbState) { AgentState.orbState.value = s; orb.setState(s) }
     private fun updateUi() { val inC = System.currentTimeMillis() < liveConvoUntil; setOrb(when { speaking -> OrbState.SPEAKING; hdRec || inC -> OrbState.LISTENING; AgentState.busy.value || AgentState.autoReels.value -> OrbState.THINKING; else -> OrbState.STANDBY }); AgentState.status.value = when { AgentState.downloadingModel.value -> "DOWNLOAD"; AgentState.autoReels.value -> "REELS"; speaking -> "SPEAKING"; hdRec -> "HEARING"; AgentState.busy.value -> "THINKING"; AgentState.directMode.value && AgentState.liveMicEnabled.value -> "DIRECT"; inC -> "LIVE"; AgentState.liveMicEnabled.value -> "WAKE ON"; else -> "STANDBY" } }
-    private fun goFg(txt: String) { val n = buildNotif(txt); if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) startForeground(NID, n, if (hasMic()) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE) else startForeground(NID, n); AgentState.serviceActive.value = true }
+    private fun goFg(txt: String) {
+    val n = buildNotif(txt)
+    try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val t = if (hasMic()) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            startForeground(NID, n, t)
+        } else startForeground(NID, n)
+        AgentState.serviceActive.value = true
+    } catch (_: Exception) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            else startForeground(NID, n)
+            AgentState.serviceActive.value = true
+        } catch (e2: Exception) { AgentState.logs.add("FG WARN: ${e2.message}") }
+    }
+}
     private fun onWake() { val now = System.currentTimeMillis(); if (hdRec || speaking || AgentState.busy.value || now - lastWake < 2600L) return; lastWake = now; liveConvoUntil = now + 45_000L; reelsJob?.cancel(); AgentState.autoReels.value = false; wakeScreen(); AgentState.logs.add("WAKE: 'Ultron' detected!"); triggerHd(false, 4800L) }
     private fun triggerHd(autoFollow: Boolean, waitMs: Long = 4800L) {
         if (hdRec || AgentState.busy.value || speaking || !hasMic()) return

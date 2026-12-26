@@ -56,7 +56,17 @@ class MainActivity : ComponentActivity() {
         val mi = ActivityManager.MemoryInfo(); getSystemService(ActivityManager::class.java)?.getMemoryInfo(mi)
         val info = "${Build.MANUFACTURER.uppercase()} ${Build.MODEL} • A${Build.VERSION.RELEASE} • ${"%.1f".format(mi.totalMem / 1073741824.0)}GB"
         if (AgentState.logs.isEmpty()) { AgentState.logs.add("ULTRON OS v1.2 — SKYDIVE & NEURAL VOICE"); AgentState.logs.add("Tap ⚙ for Settings, API Key & Voice!") }
-        setContent {
+        val lastCrash = CrashStore.get(this)
+setContent {
+    var crashText by remember { mutableStateOf(lastCrash) }
+    if (crashText != null) {
+        AlertDialog(
+            onDismissRequest = { CrashStore.clear(this@MainActivity); crashText = null },
+            title = { Text("Last Crash Reason") },
+            text = { Text(crashText!!.take(900), fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
+            confirmButton = { TextButton({ CrashStore.clear(this@MainActivity); crashText = null }) { Text("OK") } }
+        )
+    }
             var showSet by remember { mutableStateOf(false) }
             if (showSet) {
                 LiquidSettingsScreen(info, ctrlOn.value, orbOn.value, msgOn.value, { showSet = false },
